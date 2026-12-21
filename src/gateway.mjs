@@ -1,0 +1,160 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+
+class RequestError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function json(response, status, payload) {
+  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  response.end(JSON.stringify(payload));
+}
+
+function authorized(value, expected) {
+  if (typeof value !== "string") return false;
+  const received = Buffer.from(value);
+  return received.length === expected.length && timingSafeEqual(received, expected);
+}
+
+async function readTurn(request) {
+  const mediaType = request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
+  if (mediaType !== "application/json") throw new RequestError(415, "Use application/json.");
+  if (Number(request.headers["content-length"]) > MAX_BODY_BYTES) {
+    throw new RequestError(413, "This request exceeds the 16 MiB limit.");
+  }
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    length += chunk.length;
+    if (length > MAX_BODY_BYTES) throw new RequestError(413, "This request exceeds the 16 MiB limit.");
+    chunks.push(chunk);
+  }
+  let body;
+  try {
+    body = JSON.parse(Buffer.concat(chunks));
+  } catch {
+    throw new RequestError(400, "Enter valid JSON.");
+  }
+  if (typeof body?.model !== "string" || !Array.isArray(body.messages)) {
+    throw new RequestError(400, "Provide a model and messages.");
+  }
+  return body;
+}
+
+function providerPayload(body, model) {
+  const { max_completion_tokens, max_tokens, ...payload } = body;
+  const requested = max_completion_tokens ?? max_tokens;
+  payload.model = model.model;
+  payload[model.tokenField] = Number.isSafeInteger(requested) && requested > 0
+    ? Math.min(model.maxOutput, requested)
+    : model.maxOutput;
+  if (model.provider === "deepseek") {
+    // DeepSeek thinking mode requires replaying provider-specific reasoning
+    // across tool turns. Ordinary Chat Completions messages are sufficient in
+    // its non-thinking mode.
+    payload.thinking = { type: "disabled" };
+    delete payload.reasoning_effort;
+  }
+  return payload;
+}
+
+async function relay(response, body, model) {
+  const controller = new AbortController();
+  const disconnect = () => controller.abort();
+  response.once("close", disconnect);
+  try {
+    let upstream;
+    try {
+      upstream = await fetch(model.endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: body.stream ? "text/event-stream" : "application/json",
+          ...(model.key && { authorization: `Bearer ${model.key}` }),
+        },
+        body: JSON.stringify(providerPayload(body, model)),
+        redirect: "error",
+        signal: controller.signal,
+      });
+    } catch {
+      if (controller.signal.aborted) return;
+      throw new RequestError(502, `Could not reach the endpoint for ${model.id}.`);
+    }
+    if (!upstream.ok) {
+      await upstream.body?.cancel();
+      const retryAfter = upstream.headers.get("retry-after");
+      if (retryAfter) response.setHeader("retry-after", retryAfter);
+      throw new RequestError(upstream.status, `The provider for ${model.id} returned HTTP ${upstream.status}.`);
+    }
+    response.writeHead(upstream.status, {
+      "content-type": upstream.headers.get("content-type") || "application/json",
+      "cache-control": "no-store",
+    });
+    if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), response);
+    else response.end();
+  } finally {
+    response.off("close", disconnect);
+  }
+}
+
+export async function startGateway(models) {
+  const routes = new Map(models.map((model) => [model.id, model]));
+  const key = randomBytes(32).toString("base64url");
+  const authorization = Buffer.from(`Bearer ${key}`);
+  const server = createServer(async (request, response) => {
+    try {
+      if (request.headers.origin || request.headers["sec-fetch-site"]) {
+        throw new RequestError(403, "The local gateway accepts requests from the CLI.");
+      }
+      if (!authorized(request.headers.authorization, authorization)) {
+        throw new RequestError(401, "A gateway bearer token is required.");
+      }
+      if (request.method === "GET" && request.url === "/v1/models") {
+        json(response, 200, {
+          object: "list",
+          data: models.map(({ id, provider }) => ({ id, object: "model", owned_by: provider })),
+        });
+        return;
+      }
+      if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
+        throw new RequestError(404, "Unknown gateway endpoint.");
+      }
+      const body = await readTurn(request);
+      const model = routes.get(body.model);
+      if (!model) throw new RequestError(404, "Choose a configured model from agy-router models.");
+      await relay(response, body, model);
+    } catch (error) {
+      if (response.destroyed) return;
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      const status = error instanceof RequestError ? error.status : 502;
+      if (status === 413) response.setHeader("connection", "close");
+      json(response, status, {
+        error: {
+          type: status >= 500 ? "server_error" : "invalid_request_error",
+          message: error instanceof RequestError ? error.message : "The gateway could not complete the request.",
+        },
+      });
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    key,
+    close: () => new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections();
+    }),
+  };
+}

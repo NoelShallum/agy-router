@@ -1,0 +1,112 @@
+#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+
+import { antigravityVersion, launchAntigravity } from "../src/antigravity.mjs";
+import { installLauncher, uninstallLauncher } from "../src/launcher.mjs";
+import { installModel, listModels, modelKey, modelsDirectory, PROVIDERS, removeModel } from "../src/models.mjs";
+
+const HELP = `AGY Router adds external and local models to Antigravity CLI.
+
+  agy-router providers                 List provider presets
+  agy-router add PROVIDER MODEL        Add a model
+  agy-router routes                    List local routes and their key status
+  agy-router remove ID                 Remove a model alias
+  agy-router config                    Show the model configuration directory
+  agy-router doctor                    Check the CLI and model configuration
+  agy-router [agy arguments]           Start Antigravity with your routed models
+  agy-router -- [agy arguments]        Forward a command directly to Antigravity
+  agy-router install | uninstall       Manage the per-user launcher
+
+Add options:
+  --as ID                              Choose the model ID shown in Antigravity
+  --base-url URL                       Set the endpoint for the custom provider
+  --key-env NAME                       Read the API key from this variable
+  --max-output N                       Cap output tokens (default 8192)
+  --token-field NAME                   Select max_tokens or max_completion_tokens
+  --replace                            Update an existing alias
+
+Examples:
+  agy-router add ollama qwen3
+  agy-router add openrouter anthropic/claude-sonnet-4.6 --as sonnet
+  agy-router models
+  agy-router --model sonnet`;
+
+function addModel(args) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      as: { type: "string" },
+      "base-url": { type: "string" },
+      "key-env": { type: "string" },
+      "max-output": { type: "string" },
+      "token-field": { type: "string" },
+      replace: { type: "boolean" },
+    },
+  });
+  if (positionals.length !== 2) throw new Error("Usage: agy-router add PROVIDER MODEL");
+  const [provider, model] = positionals;
+  const route = installModel({
+    provider,
+    model,
+    id: values.as,
+    baseUrl: values["base-url"],
+    keyEnv: values["key-env"],
+    maxOutput: values["max-output"] === undefined ? undefined : Number(values["max-output"]),
+    tokenField: values["token-field"],
+  }, { replace: values.replace });
+  console.log(`Added ${route.id}`);
+  if (route.keyEnv && !modelKey(route)) console.log(`Set ${route.keyEnv} before launching this model.`);
+}
+
+function showRoutes(models) {
+  if (models.length === 0) {
+    console.log("Add a model with agy-router add PROVIDER MODEL.");
+    return;
+  }
+  for (const model of models) {
+    const credentials = !model.keyEnv || modelKey(model) ? "ready" : `set ${model.keyEnv}`;
+    console.log(`${model.id}\t${model.endpoint}\t${credentials}`);
+  }
+}
+
+async function main([command, ...args]) {
+  if (command === "help" || command === "--help" || command === "-h") {
+    console.log(HELP);
+  } else if (command === "--version") {
+    console.log(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
+  } else if (command === "providers") {
+    for (const [provider, preset] of Object.entries(PROVIDERS)) {
+      console.log(`${provider}\t${preset.baseUrl}\t${preset.keyEnv || "local"}`);
+    }
+    console.log("custom\t--base-url URL\t--key-env NAME (optional)");
+  } else if (command === "add") {
+    addModel(args);
+  } else if (command === "remove") {
+    if (args.length !== 1) throw new Error("Usage: agy-router remove ID");
+    console.log(`Removed ${removeModel(args[0])}`);
+  } else if (command === "config") {
+    console.log(modelsDirectory());
+  } else if (command === "routes") {
+    showRoutes(listModels());
+  } else if (command === "doctor") {
+    const models = listModels();
+    const version = antigravityVersion(models);
+    console.log(version ? `Antigravity CLI ${version}` : "Install Antigravity CLI or set AGY_ROUTER_AGY_BIN.");
+    showRoutes(models);
+    if (!version || !models.some((model) => !model.keyEnv || modelKey(model))) process.exitCode = 1;
+  } else if (command === "install") {
+    console.log(`Installed ${installLauncher()}`);
+  } else if (command === "uninstall") {
+    console.log(`Removed ${uninstallLauncher()}`);
+  } else {
+    const forwarded = command === undefined || command === "--" ? args : [command, ...args];
+    process.exitCode = await launchAntigravity(forwarded, listModels());
+  }
+}
+
+main(process.argv.slice(2)).catch((error) => {
+  console.error(`agy-router: ${error.message}`);
+  process.exitCode = 1;
+});

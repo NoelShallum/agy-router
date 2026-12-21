@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import test from "node:test";
+
+import { startGateway } from "../src/gateway.mjs";
+
+async function mockProvider(t, handler) {
+  const calls = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const call = { headers: request.headers, path: request.url, body: JSON.parse(body) };
+    calls.push(call);
+    handler(response, call);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  return { calls, endpoint: `http://127.0.0.1:${server.address().port}/v1/chat/completions` };
+}
+
+function post(gateway, body, headers = {}) {
+  return fetch(`${gateway.url}/v1/chat/completions`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${gateway.key}`,
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+test("gateway discovers aliases and routes each model with its own credential", async (t) => {
+  const respond = (response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end('{"choices":[{"message":{"role":"assistant","content":"ok"}}]}');
+  };
+  const first = await mockProvider(t, respond);
+  const second = await mockProvider(t, respond);
+  const gateway = await startGateway([
+    { id: "one", model: "upstream-one", provider: "custom", endpoint: first.endpoint, key: "provider-one", maxOutput: 8192, tokenField: "max_tokens" },
+    { id: "two", model: "upstream-two", provider: "openai", endpoint: second.endpoint, key: "provider-two", maxOutput: 2000, tokenField: "max_completion_tokens" },
+  ]);
+  t.after(gateway.close);
+
+  const headers = { authorization: `Bearer ${gateway.key}` };
+  assert.equal((await fetch(`${gateway.url}/v1/models`)).status, 401);
+  const catalog = await (await fetch(`${gateway.url}/v1/models`, { headers })).json();
+  assert.deepEqual(catalog.data.map(({ id }) => id), ["one", "two"]);
+  const messages = [{ role: "user", content: "test" }];
+  assert.equal((await post(gateway, { model: "unknown", messages })).status, 404);
+  assert.equal((await post(gateway, { model: "one", messages }, { origin: "https://example.test" })).status, 403);
+  assert.equal((await post(gateway, { model: "one", messages }, { authorization: "Bearer other" })).status, 401);
+  assert.equal(first.calls.length + second.calls.length, 0);
+
+  const tools = [{ type: "function", function: { name: "read_file" } }];
+  const firstResponse = await post(gateway, { model: "one", messages, tools, max_completion_tokens: 65535 });
+  assert.equal((await firstResponse.json()).choices[0].message.content, "ok");
+  assert.deepEqual(first.calls[0].body, { model: "upstream-one", messages, tools, max_tokens: 8192 });
+  assert.equal(first.calls[0].headers.authorization, "Bearer provider-one");
+
+  const secondResponse = await post(gateway, { model: "two", messages, max_tokens: 900 });
+  await secondResponse.text();
+  assert.deepEqual(second.calls[0].body, { model: "upstream-two", messages, max_completion_tokens: 900 });
+  assert.equal(second.calls[0].headers.authorization, "Bearer provider-two");
+});
+
+test("gateway streams responses before the provider finishes", { timeout: 10000 }, async (t) => {
+  let finish;
+  const provider = await mockProvider(t, (response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write('data: {"delta":"first"}\n\n');
+    finish = () => response.end("data: [DONE]\n\n");
+  });
+  const gateway = await startGateway([{
+    id: "local", model: "model", provider: "custom", endpoint: provider.endpoint,
+    maxOutput: 8192, tokenField: "max_tokens",
+  }]);
+  t.after(gateway.close);
+  const response = await post(gateway, { model: "local", messages: [], stream: true });
+  assert.match(response.headers.get("content-type"), /text\/event-stream/);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const first = await reader.read();
+  assert.match(decoder.decode(first.value), /"first"/);
+  finish();
+  let remaining = "";
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    remaining += decoder.decode(next.value, { stream: true });
+  }
+  assert.match(remaining, /\[DONE\]/);
+  assert.equal(provider.calls[0].headers.authorization, undefined);
+});
+
+test("gateway preserves provider status and protects credentials from echoed errors", async (t) => {
+  const provider = await mockProvider(t, (response) => {
+    response.writeHead(429, { "content-type": "application/json", "retry-after": "30" });
+    response.end('{"error":{"message":"echoed-provider-key"}}');
+  });
+  const gateway = await startGateway([{
+    id: "remote", model: "model", provider: "deepseek", endpoint: provider.endpoint,
+    key: "echoed-provider-key", maxOutput: 8192, tokenField: "max_tokens",
+  }]);
+  t.after(gateway.close);
+  const response = await post(gateway, { model: "remote", messages: [], reasoning_effort: "high" });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("retry-after"), "30");
+  assert.doesNotMatch(await response.text(), /echoed-provider-key/);
+  assert.deepEqual(provider.calls[0].body.thinking, { type: "disabled" });
+  assert.equal(provider.calls[0].body.reasoning_effort, undefined);
+});
