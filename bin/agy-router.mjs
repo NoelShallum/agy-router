@@ -96,10 +96,14 @@ async function main([command, ...args]) {
     console.log(version ? `Antigravity CLI ${version}` : "Install Antigravity CLI or set AGY_ROUTER_AGY_BIN.");
     showRoutes(models);
     if (!version || !models.some((model) => !model.keyEnv || modelKey(model))) process.exitCode = 1;
-  } else if (command === "install") {
-    console.log(`Installed ${installLauncher()}`);
-  } else if (command === "uninstall") {
-    console.log(`Removed ${uninstallLauncher()}`);
+  } else if (command === "install" || command === "uninstall") {
+    if (args.length === 1 && args[0] === "--help") {
+      console.log(`Usage: agy-router ${command}\nManages the per-user AGY Router launcher.`);
+      return;
+    }
+    if (args.length) throw new Error(`Usage: agy-router ${command}`);
+    if (command === "install") console.log(`Installed ${installLauncher()}`);
+    else console.log(`Removed ${uninstallLauncher()}`);
   } else {
     const forwarded = command === undefined || command === "--" ? args : [command, ...args];
     process.exitCode = await launchAntigravity(forwarded, listModels());

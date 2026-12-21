@@ -37,8 +37,10 @@ function fixture(t, agy = process.execPath) {
 
 test("the per-user launcher installs and lists routes from an isolated configuration", async (t) => {
   const { cli, env } = fixture(t);
-  const installed = await cli("install");
   const launcher = path.join(env.AGY_ROUTER_BIN_DIR, process.platform === "win32" ? "agy-router.cmd" : "agy-router");
+  assert.match((await cli("install", "--help")).stdout, /Usage: agy-router install/);
+  assert.throws(() => readFileSync(launcher), { code: "ENOENT" });
+  const installed = await cli("install");
   assert.ok(installed.stdout.includes(launcher));
   assert.match(readFileSync(launcher, "utf8"), /agy-router managed launcher/);
   await cli("add", "ollama", "qwen3");
@@ -47,6 +49,8 @@ test("the per-user launcher installs and lists routes from an isolated configura
     assert.match((await run(launcher, ["routes"], { env })).stdout, /ollama\/qwen3.*ready/);
   }
   assert.match((await cli("doctor")).stdout, /Antigravity CLI v\d+/);
+  assert.match((await cli("uninstall", "--help")).stdout, /Usage: agy-router uninstall/);
+  assert.match(readFileSync(launcher, "utf8"), /agy-router managed launcher/);
   await cli("uninstall");
   assert.throws(() => readFileSync(launcher), { code: "ENOENT" });
   assert.match((await cli("routes")).stdout, /ollama\/qwen3/);
