@@ -1,39 +1,50 @@
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { constants } from "node:os";
 
 import { cloudCodeModelId, googleOrigin } from "./cloud-code.mjs";
 import { startGateway } from "./gateway.mjs";
-import { modelKey } from "./models.mjs";
+import { modelKey, PROVIDERS } from "./models.mjs";
 
 const GATEWAY_TIERS = ["AGY_LLM_GATEWAY_TIER_FLASH", "AGY_LLM_GATEWAY_TIER_FLASH_LITE", "AGY_LLM_GATEWAY_TIER_PRO"];
+const GATEWAY_MODEL_LIMIT = 32;
+const AGY_MODEL_PROVIDER = /^(?:openai|anthropic|google)\//;
 
 function executable(env) {
   return env.AGY_ROUTER_AGY_BIN || "agy";
 }
 
 function childEnvironment(env, models) {
-  const keyNames = new Set(models.map(({ keyEnv }) => keyEnv?.toUpperCase()).filter(Boolean));
+  const keyNames = new Set([...models, ...Object.values(PROVIDERS)].map(({ keyEnv }) => keyEnv?.toUpperCase()).filter(Boolean));
   return Object.fromEntries(Object.entries(env).filter(([name]) => {
     const canonical = name.toUpperCase();
     return !canonical.startsWith("AGY_LLM_GATEWAY_") && !keyNames.has(canonical);
   }));
 }
 
-function gatewayEnvironment(env, models, available, gateway) {
+function gatewayEnvironment(env, models, available, gateway, selected) {
   const childEnv = childEnvironment(env, models);
   const noProxy = [childEnv.NO_PROXY || childEnv.no_proxy, "127.0.0.1", "localhost"]
     .filter(Boolean)
     .join(",");
   const tiers = {};
+  let picker;
   if (!gateway.cloudCodeUrl) {
     for (const variable of GATEWAY_TIERS) {
       const id = env[variable]?.trim();
       if (!id) continue;
-      if (!available.some((model) => model.id === id)) {
-        throw new Error(`${variable} must name a ready model from agy-router routes.`);
+      const model = available.find((entry) => entry.id === id || entry.gatewayId === id);
+      if (!model || model.supportsTools === false) {
+        throw new Error(`${variable} must name a ready model with tool support from agy-router routes.`);
       }
-      tiers[variable] = id;
+      tiers[variable] = model.gatewayId || id;
+    }
+    if (available.length > GATEWAY_MODEL_LIMIT) {
+      const ids = available.map(({ gatewayId, id }) => gatewayId || id);
+      const ordered = new Set([...selected, ...Object.values(tiers), ...ids].filter((id) => ids.includes(id)));
+      picker = [...ordered].slice(0, GATEWAY_MODEL_LIMIT).join(",");
     }
   }
   return {
@@ -44,6 +55,7 @@ function gatewayEnvironment(env, models, available, gateway) {
       AGY_LLM_GATEWAY_URL: gateway.url,
       AGY_LLM_GATEWAY_API_KEY: gateway.key,
       AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
+      ...(picker && { AGY_LLM_GATEWAY_MODELS: picker }),
       ...tiers,
     }),
   };
@@ -72,31 +84,77 @@ function signedIn(models, env) {
   }).status === 0;
 }
 
-function signedInArguments(args, models) {
-  if (args[0] === "models") return args;
-  if (args.includes("--server")) throw new Error("Signed-in routing uses an embedded Antigravity session. Remove --server.");
-  const ids = new Map(models.map(({ id }) => [id, cloudCodeModelId(id)]));
-  const forwarded = args.includes("--no-server") ? [...args] : ["--no-server", ...args];
+function gatewayModels(models) {
+  const taken = new Set(models.map(({ id }) => id));
+  return models.map((model) => {
+    if (AGY_MODEL_PROVIDER.test(model.id) || model.supportsTools === false) return model;
+    // The gateway catalog uses provider-qualified aliases for Orchestrator.
+    // The router keeps its original route IDs for CLI arguments and traces.
+    const family = model.modelProvider || (model.provider === "gemini" ? "google" : "openai");
+    let gatewayId = `${family}/${model.id}`;
+    if (taken.has(gatewayId)) {
+      const suffix = createHash("sha256").update(model.id).digest("hex").slice(0, 12);
+      do {
+        gatewayId += `~${suffix}`;
+      } while (taken.has(gatewayId));
+    }
+    taken.add(gatewayId);
+    return { ...model, gatewayId };
+  });
+}
+
+function modelArguments(args, ids) {
+  const forwarded = [...args];
+  const selected = [];
   for (let index = 0; index < forwarded.length; index++) {
     const argument = forwarded[index];
     if (argument === "--") break;
-    if (argument === "--model") {
-      const id = forwarded[++index];
-      if (ids.has(id)) forwarded[index] = ids.get(id);
-    } else if (argument.startsWith("--model=")) {
-      const id = argument.slice("--model=".length);
-      if (ids.has(id)) forwarded[index] = `--model=${ids.get(id)}`;
+    const flag = argument.split("=", 1)[0];
+    if (flag !== "--model" && flag !== "--settings") continue;
+    const inlineFlag = argument.includes("=");
+    if (!inlineFlag) index++;
+    const value = inlineFlag ? argument.slice(flag.length + 1) : forwarded[index];
+    if (value === undefined) continue;
+    if (flag === "--model") {
+      const id = ids.get(value) ?? value;
+      selected.push(id);
+      forwarded[index] = inlineFlag ? `${flag}=${id}` : id;
+    } else {
+      const inlineSettings = value.trimStart().startsWith("{");
+      let settings;
+      try {
+        settings = JSON.parse(inlineSettings ? value : readFileSync(value, "utf8"));
+      } catch {
+        // Let Antigravity report invalid or unreadable settings.
+        continue;
+      }
+      let changed = false;
+      for (const role of ["planner", "executor"]) {
+        const id = settings?.orchestrator?.[role];
+        if (typeof id !== "string" || !id) continue;
+        const resolved = inlineSettings ? ids.get(id) ?? id : id;
+        selected.push(resolved);
+        if (resolved !== id) {
+          settings.orchestrator[role] = resolved;
+          changed = true;
+        }
+      }
+      if (changed) {
+        const json = JSON.stringify(settings);
+        forwarded[index] = inlineFlag ? `${flag}=${json}` : json;
+      }
     }
   }
-  return forwarded;
+  return { forwarded, selected };
 }
 
-export async function launchAntigravity(args, models, { env = process.env, gatewayOnly = false, traceFile } = {}) {
+export async function launchAntigravity(args, models, { env = process.env, gatewayOnly = false, traceFile, provider } = {}) {
   const lifecycle = args[0] === "login" || args[0] === "logout";
-  const available = models
+  const available = models.filter((model) => !provider || model.provider === provider)
     .map((model) => ({ ...model, key: modelKey(model, env) }))
     .filter((model) => !model.keyEnv || model.key);
   const native = !lifecycle && !gatewayOnly && signedIn(models, env);
+  if (provider && !available.length) throw new Error(`No ready models from ${provider}. Check agy-router routes.`);
   if (!lifecycle && !native && models.length === 0) {
     throw new Error("Add a model with agy-router add before starting a session.");
   }
@@ -107,13 +165,23 @@ export async function launchAntigravity(args, models, { env = process.env, gatew
 
   const routed = !lifecycle && available.length > 0;
   const cloudCodeOrigin = routed && native ? googleOrigin(env.CLOUD_CODE_URL) : undefined;
-  const forwarded = cloudCodeOrigin ? signedInArguments(args, available) : args;
-  const gateway = routed ? await startGateway(available, { cloudCodeOrigin, traceFile }) : undefined;
+  const served = routed && !cloudCodeOrigin ? gatewayModels(available) : available;
+  let forwarded = args;
+  let selected = [];
+  if (routed && args[0] !== "models") {
+    const ids = new Map(served.map(({ id, gatewayId }) => [id, cloudCodeOrigin ? cloudCodeModelId(id) : gatewayId || id]));
+    if (cloudCodeOrigin && args.includes("--server")) {
+      throw new Error("Signed-in routing uses an embedded Antigravity session. Remove --server.");
+    }
+    ({ forwarded, selected } = modelArguments(args, ids));
+    if (cloudCodeOrigin && !forwarded.includes("--no-server")) forwarded.unshift("--no-server");
+  }
+  const gateway = routed ? await startGateway(served, { cloudCodeOrigin, traceFile }) : undefined;
   const handlers = new Map();
   try {
     const child = spawn(executable(env), forwarded, {
       stdio: "inherit",
-      env: gateway ? gatewayEnvironment(env, models, available, gateway) : childEnvironment(env, models),
+      env: gateway ? gatewayEnvironment(env, models, served, gateway, selected) : childEnvironment(env, models),
     });
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       const forward = () => child.kill(signal);

@@ -196,6 +196,44 @@ test("external role registration preserves missing and empty account roles", asy
   assert.deepEqual(await getExperiments(), experiments);
 });
 
+test("larger native catalogs allocate unique model profiles and register tool-capable routes", async (t) => {
+  const models = Array.from({ length: 61 }, (_, index) => ({
+    id: `custom/provider/chat-${index}`,
+    contextWindow: 128000,
+    maxOutput: 8192,
+    supportsTools: index !== 4,
+  }));
+  const googleEntry = { model: "MODEL_PLACEHOLDER_M408", displayName: "Gemini Neon" };
+  const gateway = await startGateway(models, {
+    cloudCodeOrigin: upstreamGoogle,
+    fetchGoogle: async (url) => {
+      if (url.endsWith(":fetchAvailableModels")) return Response.json({ models: { [nativeModel]: googleEntry } });
+      return Response.json({ flags: [{
+        name: "orchestrator-model-roles",
+        stringValue: JSON.stringify({ orchestrators: [nativeModel], executors: [nativeModel] }),
+      }] });
+    },
+  });
+  t.after(gateway.close);
+  const request = async (method) => (await fetch(`${gateway.cloudCodeUrl}/v1internal:${method}`, {
+    method: "POST",
+    headers: { authorization: "Bearer fixture-google-oauth" },
+    body: "{}",
+  })).json();
+  const catalog = await request("fetchAvailableModels");
+  const ids = models.map(({ id }) => cloudCodeModelId(id));
+  assert.deepEqual(Object.keys(catalog.models), [nativeModel, ...ids]);
+  assert.equal(new Set(Object.values(catalog.models).map(({ model }) => model)).size, 62);
+  assert.equal(catalog.models[ids[0]].maxTokens, 128000);
+  assert.deepEqual(catalog.models[nativeModel], googleEntry);
+  const experiments = await request("listExperiments");
+  const eligible = ids.filter((_, index) => index !== 4);
+  assert.deepEqual(JSON.parse(experiments.flags[0].stringValue), {
+    orchestrators: [nativeModel, ...eligible],
+    executors: [nativeModel, ...eligible],
+  });
+});
+
 test("Google authorization errors reach Antigravity and the native origin cannot be replaced by a provider", async (t) => {
   const fetchGoogle = async () => Response.json({ error: { code: 403, message: "Account access required." } }, { status: 403 });
   const gateway = await startGateway([], { cloudCodeOrigin: upstreamGoogle, fetchGoogle });

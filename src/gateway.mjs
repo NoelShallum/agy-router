@@ -34,6 +34,13 @@ function providerPayload(body, model) {
   payload[model.tokenField] = Number.isSafeInteger(requested) && requested > 0
     ? Math.min(model.maxOutput, requested)
     : model.maxOutput;
+  if (model.supportsTemperature === false) delete payload.temperature;
+  if (model.supportsTopP === false) delete payload.top_p;
+  if (model.supportsTools === false) {
+    delete payload.tools;
+    delete payload.tool_choice;
+    delete payload.parallel_tool_calls;
+  }
   if (model.provider === "deepseek" ||
       (model.provider === "opencode-go" && model.model.startsWith("deepseek-"))) {
     // DeepSeek thinking mode requires replaying provider-specific reasoning
@@ -142,6 +149,9 @@ async function relay(response, body, model, sessionId, trace) {
 
 export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, traceFile } = {}) {
   const routes = new Map(models.map((model) => [model.id, model]));
+  for (const model of models) {
+    if (model.gatewayId) routes.set(model.gatewayId, model);
+  }
   const key = randomBytes(32).toString("base64url");
   const sessionId = randomUUID();
   const authorization = Buffer.from(`Bearer ${key}`);
@@ -171,7 +181,7 @@ export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, trace
       if (request.method === "GET" && request.url === "/v1/models") {
         json(response, 200, {
           object: "list",
-          data: models.map(({ id, provider }) => ({ id, object: "model", owned_by: provider })),
+          data: models.map(({ id, gatewayId, provider }) => ({ id: gatewayId || id, object: "model", owned_by: provider })),
         });
         return;
       }

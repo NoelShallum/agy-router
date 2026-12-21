@@ -9,8 +9,13 @@ export const PROVIDERS = Object.freeze({
   gemini: { baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", keyEnv: "GEMINI_API_KEY" },
   kimi: { baseUrl: "https://api.moonshot.ai/v1", keyEnv: "MOONSHOT_API_KEY" },
   ollama: { baseUrl: "http://127.0.0.1:11434/v1" },
+  "ollama-cloud": { baseUrl: "https://ollama.com/v1", keyEnv: "OLLAMA_API_KEY" },
   openai: { baseUrl: "https://api.openai.com/v1", keyEnv: "OPENAI_API_KEY", tokenField: "max_completion_tokens" },
-  "opencode-go": { baseUrl: "https://opencode.ai/inference/go/v1", keyEnv: "OPENCODE_GO_API_KEY" },
+  "opencode-go": {
+    baseUrl: "https://opencode.ai/inference/go/openai/v1",
+    modelsUrl: "https://opencode.ai/inference/go/v1/models",
+    keyEnv: "OPENCODE_GO_API_KEY",
+  },
   openrouter: { baseUrl: "https://openrouter.ai/api/v1", keyEnv: "OPENROUTER_API_KEY" },
 });
 
@@ -35,7 +40,7 @@ function normalizeModelId(value) {
   return id;
 }
 
-function completionsEndpoint(baseUrl) {
+export function completionsEndpoint(baseUrl) {
   let endpoint;
   try {
     endpoint = new URL(baseUrl);
@@ -97,7 +102,7 @@ function modelPath(directory, id) {
   return path.join(directory, `${key}.json`);
 }
 
-export function listModels(env = process.env) {
+export function listModels(env = process.env, { includeStarterModels = true } = {}) {
   const directory = modelsDirectory(env);
   let files = [];
   try {
@@ -106,7 +111,7 @@ export function listModels(env = process.env) {
     if (error.code !== "ENOENT") throw error;
   }
   const models = new Map();
-  if (env.OPENCODE_GO_API_KEY?.trim()) {
+  if (includeStarterModels && env.OPENCODE_GO_API_KEY?.trim()) {
     for (const model of GO_STARTER_MODELS) {
       const entry = normalizeModel({ provider: "opencode-go", model });
       models.set(entry.id, entry);

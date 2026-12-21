@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { discoverModels } from "../src/discovery.mjs";
 import { installModel, listModels, modelKey, modelsDirectory, removeModel } from "../src/models.mjs";
 
 function environment(t) {
@@ -19,7 +20,7 @@ test("an OpenCode Go key adds DeepSeek models without a configuration file", (t)
     "opencode-go/deepseek-v4.1-flash",
     "opencode-go/deepseek-v4-pro",
   ]));
-  assert.ok(models.every((model) => model.endpoint === "https://opencode.ai/inference/go/v1/chat/completions"));
+  assert.ok(models.every((model) => model.endpoint === "https://opencode.ai/inference/go/openai/v1/chat/completions"));
   assert.ok(models.every((model) => modelKey(model, env) === "fixture-go-key"));
   assert.equal(existsSync(modelsDirectory(env)), false);
   assert.deepEqual(listModels({ ...env, OPENCODE_GO_API_KEY: "" }), []);
@@ -68,4 +69,97 @@ test("custom routes accept loopback HTTP and reject URLs carrying credentials", 
   }
   assert.throws(() => installModel({ ...custom, baseUrl: "https://example.test", maxOutput: 0 }, { env }), /positive integer/);
   assert.throws(() => installModel({ provider: "openai", model: "test", baseUrl: "https://custom.example.test" }, { env }), /custom provider/);
+});
+
+test("connected providers discover the full chat catalog and retain model capabilities", async (t) => {
+  const env = {
+    ...environment(t),
+    OPENROUTER_API_KEY: "",
+    OPENCODE_GO_API_KEY: "fixture-go-key",
+    OLLAMA_API_KEY: "fixture-ollama-key",
+  };
+  const go = [
+    {
+      id: "gpt-6-luna",
+      type: "chat",
+      api: { responses: {} },
+      limit: { context: 1050000, output: 128000 },
+      modalities: { input: ["text", "image/png"], output: ["text"] },
+      capabilities: { tools: { supported: true }, temperature: false },
+    },
+    ...Array.from({ length: 31 }, (_, index) => ({ id: `go-chat-${index}`, type: "chat" })),
+    { id: "embed-example", type: "embedding" },
+    { id: "decision-example", type: "decision" },
+  ];
+  const ollama = Array.from({ length: 29 }, (_, index) => ({ id: `cloud-chat:${index}` }));
+  const models = await discoverModels(env, {
+    fetchModels: async (url, options) => {
+      assert.equal(options.redirect, "error");
+      if (url.href === "https://opencode.ai/inference/go/v1/models") {
+        assert.equal(options.headers.authorization, "Bearer fixture-go-key");
+        return Response.json({ data: go });
+      }
+      assert.equal(url.href, "https://ollama.com/v1/models");
+      assert.equal(options.headers.authorization, "Bearer fixture-ollama-key");
+      return Response.json({ data: ollama });
+    },
+    warn: assert.fail,
+  });
+  assert.equal(models.length, 61);
+  assert.deepEqual(new Set(models.filter(({ provider }) => provider === "opencode-go").map(({model}) => model)),
+    new Set(go.filter(({type}) => type === "chat").map(({id}) => id)));
+  const gpt = models.find(({ id }) => id === "opencode-go/gpt-6-luna");
+  assert.equal(gpt.endpoint, "https://opencode.ai/inference/go/openai/v1/chat/completions");
+  assert.equal(gpt.tokenField, "max_completion_tokens");
+  assert.equal(gpt.contextWindow, 1050000);
+  assert.equal(gpt.supportsTools, true);
+  assert.equal(gpt.supportsImages, true);
+  assert.equal(gpt.supportsTemperature, false);
+  assert.equal(existsSync(modelsDirectory(env)), false);
+});
+
+test("custom catalog pages use the configured origin and preserve saved aliases", async (t) => {
+  const env = { ...environment(t), OPENROUTER_API_KEY: "", CUSTOM_API_KEY: "fixture-custom" };
+  const entry = installModel({
+    provider: "custom",
+    model: "vendor:first",
+    id: "custom-first",
+    baseUrl: "https://example.test/tenant/v1",
+    keyEnv: "CUSTOM_API_KEY",
+    maxOutput: 1200,
+  }, { env });
+  const called = [];
+  const found = await discoverModels(env, {
+    fetchModels: async (url, options) => {
+      assert.equal(options.headers.authorization, "Bearer fixture-custom");
+      called.push(url.href);
+      if (url.searchParams.get("after") === "vendor:first") {
+        return Response.json({ data: [{ id: "vendor:second", capabilities: { tools: { supported: false } } }] });
+      }
+      return Response.json({ data: [{ id: "vendor:first", context_window: 16000 }], has_more: true });
+    },
+    warn: assert.fail,
+  });
+  assert.deepEqual(called, ["https://example.test/tenant/v1/models", "https://example.test/tenant/v1/models?after=vendor%3Afirst"]);
+  assert.deepEqual(found.find(({ id }) => id === entry.id), { ...entry, contextWindow: 16000 });
+  const second = found.find(({ model }) => model === "vendor:second");
+  assert.match(second.id, /^custom\/[a-f0-9]{12}\/vendor:second$/);
+  assert.equal(second.supportsTools, false);
+  assert.equal(second.endpoint, entry.endpoint);
+  assert.deepEqual(listModels(env), [entry]);
+});
+
+test("failed catalog discovery leaves local routes and fallback models usable", async (t) => {
+  const env = { ...environment(t), OPENROUTER_API_KEY: "", OPENCODE_GO_API_KEY: "fixture-go-key" };
+  installModel({ provider: "ollama", model: "local-example" }, { env });
+  const warnings = [];
+  const models = await discoverModels(env, {
+    fetchModels: async () => Response.json({}, { status: 503 }),
+    warn: (message) => warnings.push(message),
+  });
+  assert.deepEqual(new Set(models.map(({ id }) => id)), new Set([
+    "ollama/local-example", "opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4-pro",
+  ]));
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings.every((message) => message.includes("HTTP 503")));
 });

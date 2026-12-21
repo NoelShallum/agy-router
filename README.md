@@ -47,31 +47,36 @@ and while signed out.
 
 ## Add models
 
+AGY Router loads the chat catalog from each connected provider's model-list
+endpoint at startup. Set a preset's API key to connect it. An existing custom
+route also connects its endpoint and discovers the other chat models there.
+Run `agy-router routes` to see the full catalog and any saved model aliases.
+Saved routes are available when a provider's catalog is temporarily unreachable.
+
 ### OpenCode Go quick start
 
 Create an API key in your OpenCode Go workspace and set `OPENCODE_GO_API_KEY`
-in your shell. AGY Router automatically adds DeepSeek V4.1 Flash and V4 Pro.
+in your shell. AGY Router loads the chat models available to that key.
 [OpenCode Go setup and API](https://opencode.ai/docs/console/go/)
 
 ```bash
 read -rsp 'OpenCode Go API key: ' OPENCODE_GO_API_KEY
 export OPENCODE_GO_API_KEY
 printf '\n'
-agy-router models
-agy-router --model opencode-go/deepseek-v4.1-flash
+agy-router routes
+agy-router --model opencode-go/gpt-6-luna
 ```
 
-Use `/model` to switch to `opencode-go/deepseek-v4-pro` during the session.
-You can add more OpenCode Go models with `agy-router add opencode-go MODEL_ID`.
+Use `/model` to switch to another available model during the session.
+Use `agy-router add opencode-go MODEL_ID --as ALIAS` to give a model a
+custom alias.
 
 ### DeepSeek API
 
-For DeepSeek, set `DEEPSEEK_API_KEY` in your terminal and add a model ID
-from your provider account. [DeepSeek API documentation](https://api-docs.deepseek.com/)
+Set `DEEPSEEK_API_KEY` in your terminal. [DeepSeek API documentation](https://api-docs.deepseek.com/)
 
 ```sh
-agy-router add deepseek deepseek-v4-pro
-agy-router models
+agy-router routes
 agy-router --model deepseek/deepseek-v4-pro
 ```
 
@@ -102,6 +107,7 @@ agy-router --model lab
 | `gemini` | `GEMINI_API_KEY` |
 | `kimi` | `MOONSHOT_API_KEY` |
 | `ollama` | Optional for local Ollama |
+| `ollama-cloud` | `OLLAMA_API_KEY` |
 | `openai` | `OPENAI_API_KEY` |
 | `opencode-go` | `OPENCODE_GO_API_KEY` |
 | `openrouter` | `OPENROUTER_API_KEY` |
@@ -121,7 +127,7 @@ agy-router remove lab
 agy-router uninstall
 ```
 
-`doctor` checks your installed CLI, model routes, and key availability locally.
+`doctor` checks your installed CLI, model routes, and key availability.
 The configuration directory stores model IDs, endpoints, and environment
 variable names. The launcher runs a private loopback router for each session.
 Google requests use the CLI's existing sign-in and go to Google. External
@@ -131,21 +137,34 @@ account. [Antigravity gateway protocol](https://docs.cloud.google.com/gemini/ent
 
 ## Choose planner, executor, and subagent models
 
-With an Antigravity account that supports custom Orchestrator roles, start
-`agy-router` and open `/model`. Highlight **Orchestrator**, use the arrow keys
-to choose a planner, then press **Tab** to choose an executor. The role lists
-include the ready external routes alongside the models from your account.
-Choose a provider and model with tool-calling support for coding tasks.
-[Antigravity Orchestrator model selection](https://antigravity.google/docs/models/#orchestrator)
+Start an OpenCode Go gateway session with `agy-router --gateway-only --provider opencode-go`
+and open `/model`. Highlight **Orchestrator**, use the arrow
+keys to choose a planner, then press **Tab** to choose an executor. Antigravity
+shows the gateway's provider-qualified model IDs in the picker. AGY Router
+accepts the shorter aliases from `agy-router routes` with `--model`.
+Signed-in sessions add tool-capable external models to the Orchestrator roles
+available to the account. [Antigravity model selection](https://antigravity.google/docs/models/#orchestrator)
+
+Antigravity's enterprise gateway picker supports up to 32 custom models.
+Use `--provider ID` for a provider-specific picker or use `--model ID` to
+launch directly with any ready route. [Antigravity gateway model configuration](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#configure_models)
+
+To preselect both roles, pass route IDs in inline `--settings`. These
+choices stay available in the picker even when multiple providers are connected.
+
+```bash
+agy-router --gateway-only --model Orchestrator \
+  --settings '{"orchestrator":{"planner":"opencode-go/gpt-6-luna","executor":"opencode-go/kimi-k3"}}'
+```
 
 In an external-only session, select a model for a subagent tier with
-Antigravity's gateway settings. This example runs the main agent on Flash and
-lets an invocation of the `pro` tier run on V4 Pro.
+Antigravity's gateway settings. This example uses GPT-6 Luna as the main
+agent and GLM-5.3 Flash for `pro` subagents.
 [Antigravity gateway model tiers](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway)
 
 ```bash
-AGY_LLM_GATEWAY_TIER_PRO=opencode-go/deepseek-v4-pro \
-  agy-router --gateway-only --model opencode-go/deepseek-v4.1-flash
+AGY_LLM_GATEWAY_TIER_PRO=opencode-go/glm-5.3-flash \
+  agy-router --gateway-only --provider opencode-go --model opencode-go/gpt-6-luna
 ```
 
 ## Inspect a provider error

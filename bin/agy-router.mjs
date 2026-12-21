@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 import { antigravityVersion, launchAntigravity } from "../src/antigravity.mjs";
+import { discoverModels } from "../src/discovery.mjs";
 import { installLauncher, uninstallLauncher } from "../src/launcher.mjs";
 import { installModel, listModels, modelKey, modelsDirectory, PROVIDERS, removeModel } from "../src/models.mjs";
 
@@ -10,12 +11,13 @@ const HELP = `AGY Router adds external and local models to Antigravity CLI.
 
   agy-router providers                 List provider presets
   agy-router add PROVIDER MODEL        Add a model
-  agy-router routes                    List local routes and their key status
+  agy-router routes                    List connected provider models and key status
   agy-router remove ID                 Remove a model alias
   agy-router config                    Show the model configuration directory
   agy-router doctor                    Check the CLI and model configuration
   agy-router [agy arguments]           Start Antigravity with your routed models
   agy-router --gateway-only [args]     Start with external and local models only
+  agy-router --provider ID [args]       Show one external provider in this session
   agy-router --trace-file FILE [args]  Record external requests and provider errors
   agy-router -- [agy arguments]        Forward a command directly to Antigravity
   agy-router install | uninstall       Manage the per-user launcher
@@ -79,6 +81,12 @@ function launchOptions(args) {
   while (index < args.length) {
     if (args[index] === "--gateway-only") {
       options.gatewayOnly = true;
+    } else if (args[index] === "--provider") {
+      const provider = args[++index];
+      if (provider !== "custom" && !Object.hasOwn(PROVIDERS, provider)) {
+        throw new Error("Pass a provider from agy-router providers after --provider.");
+      }
+      options.provider = provider;
     } else if (args[index] === "--trace-file") {
       const filename = args[++index];
       if (!filename || filename.startsWith("-")) throw new Error("Pass a filename after --trace-file.");
@@ -110,9 +118,9 @@ async function main([command, ...args]) {
   } else if (command === "config") {
     console.log(modelsDirectory());
   } else if (command === "routes") {
-    showRoutes(listModels());
+    showRoutes(await discoverModels());
   } else if (command === "doctor") {
-    const models = listModels();
+    const models = await discoverModels();
     const version = antigravityVersion(models);
     console.log(version ? `Antigravity CLI ${version}` : "Install Antigravity CLI or set AGY_ROUTER_AGY_BIN.");
     showRoutes(models);
@@ -127,7 +135,9 @@ async function main([command, ...args]) {
     else console.log(`Removed ${uninstallLauncher()}`);
   } else {
     const forwarded = launchOptions(command === undefined ? args : [command, ...args]);
-    process.exitCode = await launchAntigravity(forwarded.args, listModels(), forwarded.options);
+    const lifecycle = ["login", "logout"].includes(forwarded.args[0]);
+    const models = lifecycle ? listModels() : await discoverModels();
+    process.exitCode = await launchAntigravity(forwarded.args, models, forwarded.options);
   }
 }
 

@@ -74,14 +74,14 @@ test("launcher supplies only the session credential and retains the model routes
     assert.equal(process.env.FIXTURE_PROVIDER_KEY, undefined);
     assert.equal(process.env.AGY_LLM_GATEWAY_MODELS, undefined);
     assert.equal(process.env.AGY_LLM_GATEWAY_WIRE_PROTOCOL, "openai");
-    assert.equal(process.env.AGY_LLM_GATEWAY_TIER_PRO, "fixture");
+    assert.equal(process.env.AGY_LLM_GATEWAY_TIER_PRO, "openai/fixture");
     const response = await fetch(process.env.AGY_LLM_GATEWAY_URL + "/v1/models", {
       headers: { authorization: "Bearer " + process.env.AGY_LLM_GATEWAY_API_KEY },
     });
     assert.equal(response.status, 200);
     console.log((await response.json()).data[0].id);
   `);
-  assert.equal((await cli("--", program)).stdout.trim(), "fixture");
+  assert.equal((await cli("--", program)).stdout.trim(), "openai/fixture");
 });
 
 test("a signed-in launcher selects the local Cloud Code router with the requested external model", {
@@ -128,6 +128,11 @@ test("official Antigravity discovers a route and completes a tool turn", {
   const marker = "AGY_LOCAL_FILE_CONTENT";
   writeFileSync(filename, marker);
   const mock = createServer(async (request, response) => {
+    if (request.method === "GET" && request.url === "/v1/models") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end('{"data":[{"id":"fixture-upstream"}]}');
+      return;
+    }
     let input = "";
     for await (const chunk of request) input += chunk;
     const body = JSON.parse(input);

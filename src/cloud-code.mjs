@@ -12,8 +12,9 @@ const GOOGLE_ORIGINS = new Set([
 ]);
 const MODEL_PREFIX = "agy-router-";
 // Cloud Code pairs a selectable model key with an Antigravity model-profile enum.
-// Use profile-backed slots that are absent from the account's own catalog.
+// Prefer the profile-backed slots before the other placeholders in CLI 1.6.
 const PROFILE_SLOTS = [408, 409, 410, 411, 412, 413, 420, 421, 429, 430, 431, 124, 317, 26, 35, 148];
+const CATALOG_SLOTS = [...new Set([...PROFILE_SLOTS, ...Array.from({ length: 1651 }, (_, index) => index)])];
 const GENERATION = new Set(["generateContent", "streamGenerateContent", "countTokens"]);
 const HOP_HEADERS = [
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
@@ -40,7 +41,7 @@ function mergeCatalog(catalog, routes) {
   }
   const native = catalog.models ?? {};
   const occupied = new Set(Object.values(native).map((entry) => entry?.model));
-  const slots = PROFILE_SLOTS.filter((slot) => !occupied.has(1000 + slot) && !occupied.has(`MODEL_PLACEHOLDER_M${slot}`));
+  const slots = CATALOG_SLOTS.filter((slot) => !occupied.has(1000 + slot) && !occupied.has(`MODEL_PLACEHOLDER_M${slot}`));
   const entries = {};
   for (const [id, route] of routes) {
     if (Object.hasOwn(native, id)) continue;
@@ -49,14 +50,18 @@ function mergeCatalog(catalog, routes) {
     entries[id] = {
       model: `MODEL_PLACEHOLDER_M${slot}`,
       displayName: route.id,
-      maxTokens: Math.max(131072, route.maxOutput + 65536),
+      maxTokens: route.contextWindow ?? Math.max(131072, route.maxOutput + 65536),
       maxOutputTokens: route.maxOutput,
+      ...(route.supportsImages === true && { supportsImages: true }),
       tokenizerType: "LLAMA_WITH_SPECIAL",
       apiProvider: "API_PROVIDER_GOOGLE_GEMINI",
       modelProvider: "MODEL_PROVIDER_GOOGLE",
     };
   }
   const ids = Object.keys(entries);
+  if (ids.length < routes.size) {
+    console.error(`agy-router: Antigravity published ${ids.length} of ${routes.size} external models to its signed-in picker. Use --gateway-only for the full external catalog.`);
+  }
   catalog.models = { ...native, ...entries };
 
   // Keep the account's default, tiers, and picker groups. Add external IDs to
@@ -131,7 +136,8 @@ async function forwardGoogle(request, response, target, body, method, registry, 
       const experiments = JSON.parse(catalogBytes);
       // The CLI can fetch experiments before its model catalog. It resolves
       // role IDs against the models available to the current session.
-      const externalIds = registry.listed ?? [...registry.routes.keys()].slice(0, PROFILE_SLOTS.length);
+      const externalIds = (registry.listed ?? [...registry.routes.keys()].slice(0, CATALOG_SLOTS.length))
+        .filter((id) => registry.routes.get(id)?.supportsTools !== false);
       if (addOrchestratorModels(experiments, externalIds)) {
         json(response, upstream.status, experiments);
         return;
