@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { startGateway } from "../src/gateway.mjs";
@@ -137,4 +140,37 @@ test("OpenCode Go gets the router identity and a stable session ID", async (t) =
   assert.equal(second.headers["x-opencode-session"], first.headers["x-opencode-session"]);
   assert.equal(first.headers.authorization, "Bearer test-go-key");
   assert.deepEqual(second.body.thinking, { type: "disabled" });
+});
+
+test("a private trace records the exact external JSON and the redacted provider validation failure", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "agy-router-trace-"));
+  let gateway;
+  t.after(async () => {
+    await gateway?.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const traceFile = join(directory, "upstream.jsonl");
+  const key = "private-fixture-provider-key";
+  const provider = await mockProvider(t, (response) => {
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "Invalid schema: maxItems must be an integer. " + key } }));
+  });
+  gateway = await startGateway([{
+    id: "trace-model", model: "fixture-upstream", endpoint: provider.endpoint,
+    provider: "custom", key, maxOutput: 8192, tokenField: "max_tokens",
+  }], { traceFile });
+  const response = await post(gateway, { model: "trace-model", messages: [{ role: "user", content: "test" }] });
+  assert.equal(response.status, 400);
+  const message = (await response.json()).error.message;
+  assert.match(message, /maxItems must be an integer/);
+  assert.doesNotMatch(message, /private-fixture-provider-key/);
+  const contents = readFileSync(traceFile, "utf8");
+  assert.doesNotMatch(contents, /private-fixture-provider-key|authorization/);
+  const [sent, received] = contents.trim().split("\n").map(JSON.parse);
+  assert.equal(sent.event, "request");
+  assert.equal(sent.body, JSON.stringify(provider.calls[0].body));
+  assert.equal(received.id, sent.id);
+  assert.equal(received.status, 400);
+  assert.match(received.body, /maxItems must be an integer/);
+  if (process.platform !== "win32") assert.equal(statSync(traceFile).mode & 0o777, 0o600);
 });

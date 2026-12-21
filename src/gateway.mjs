@@ -7,6 +7,7 @@ import { pipeline } from "node:stream/promises";
 
 import { createCloudCodeHandler } from "./cloud-code.mjs";
 import { json, parseJson, readBody, RequestError } from "./http.mjs";
+import { openUpstreamTrace, redactCredentials } from "./upstream-trace.mjs";
 
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
@@ -44,7 +45,49 @@ function providerPayload(body, model) {
   return payload;
 }
 
-async function complete(body, model, sessionId, signal) {
+async function readProviderError(response) {
+  if (!response.body) return {};
+  const reader = response.body.getReader();
+  const limit = 16 * 1024;
+  const chunks = [];
+  let bytes = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(value.subarray(0, limit - bytes));
+      bytes += value.byteLength;
+      if (bytes >= limit) {
+        truncated = true;
+        break;
+      }
+    }
+  } catch {
+    truncated = true;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return { body: Buffer.concat(chunks).toString("utf8"), truncated };
+}
+
+function validationDetail(upstream, errorBody, key) {
+  if (errorBody.truncated || ![400, 422].includes(upstream.status)) return "";
+  try {
+    const error = JSON.parse(errorBody.body);
+    const message = error?.error?.message ?? error?.message;
+    if (typeof message !== "string") return "";
+    return redactCredentials(message, [key]).replace(/[\p{Cc}\p{Cf}]/gu, " ").trim().slice(0, 500);
+  } catch {
+    return "";
+  }
+}
+
+async function complete(body, model, sessionId, signal, trace) {
+  const serialized = JSON.stringify(providerPayload(body, model));
+  const id = trace && randomUUID();
+  const route = model.id;
+  trace?.write({ event: "request", id, route, endpoint: model.endpoint, body: serialized });
   let upstream;
   try {
     upstream = await fetch(model.endpoint, {
@@ -58,29 +101,34 @@ async function complete(body, model, sessionId, signal) {
           "x-opencode-session": sessionId,
         }),
       },
-      body: JSON.stringify(providerPayload(body, model)),
+      body: serialized,
       redirect: "error",
       signal,
     });
   } catch {
     signal.throwIfAborted();
+    trace?.write({ event: "response", id, route, status: 502 });
     throw new RequestError(502, `Could not reach the endpoint for ${model.id}.`);
   }
   if (!upstream.ok) {
-    await upstream.body?.cancel();
-    const error = new RequestError(upstream.status, `The provider for ${model.id} returned HTTP ${upstream.status}.`);
+    const failure = await readProviderError(upstream);
+    trace?.write({ event: "response", id, route, status: upstream.status, ...failure });
+    const detail = validationDetail(upstream, failure, model.key);
+    const summary = `The provider for ${model.id} returned HTTP ${upstream.status}.`;
+    const error = new RequestError(upstream.status, detail ? `${summary} ${detail}` : summary);
     error.retryAfter = upstream.headers.get("retry-after");
     throw error;
   }
+  trace?.write({ event: "response", id, route, status: upstream.status });
   return upstream;
 }
 
-async function relay(response, body, model, sessionId) {
+async function relay(response, body, model, sessionId, trace) {
   const controller = new AbortController();
   const disconnect = () => controller.abort();
   response.once("close", disconnect);
   try {
-    const upstream = await complete(body, model, sessionId, controller.signal);
+    const upstream = await complete(body, model, sessionId, controller.signal, trace);
     response.writeHead(upstream.status, {
       "content-type": upstream.headers.get("content-type") || "application/json",
       "cache-control": "no-store",
@@ -92,7 +140,7 @@ async function relay(response, body, model, sessionId) {
   }
 }
 
-export async function startGateway(models, { cloudCodeOrigin, fetchGoogle } = {}) {
+export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, traceFile } = {}) {
   const routes = new Map(models.map((model) => [model.id, model]));
   const key = randomBytes(32).toString("base64url");
   const sessionId = randomUUID();
@@ -101,8 +149,9 @@ export async function startGateway(models, { cloudCodeOrigin, fetchGoogle } = {}
   const handleCloudCode = cloudCodeOrigin && createCloudCodeHandler(models, {
     origin: cloudCodeOrigin,
     fetchGoogle,
-    complete: (body, model, signal) => complete(body, model, sessionId, signal),
+    complete: (body, model, signal) => complete(body, model, sessionId, signal, trace),
   });
+  const trace = traceFile ? openUpstreamTrace(traceFile, models) : undefined;
   const server = createServer(async (request, response) => {
     const cloudCode = handleCloudCode && request.url.startsWith(`${prefix}/`);
     try {
@@ -132,7 +181,7 @@ export async function startGateway(models, { cloudCodeOrigin, fetchGoogle } = {}
       const body = await readTurn(request);
       const model = routes.get(body.model);
       if (!model) throw new RequestError(404, "Choose a configured model from agy-router models.");
-      await relay(response, body, model, sessionId);
+      await relay(response, body, model, sessionId, trace);
     } catch (error) {
       if (response.destroyed) return;
       if (response.headersSent) {
@@ -150,14 +199,22 @@ export async function startGateway(models, { cloudCodeOrigin, fetchGoogle } = {}
       });
     }
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+  } catch (error) {
+    trace?.close();
+    throw error;
+  }
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     key,
     ...(handleCloudCode && { cloudCodeUrl: `http://127.0.0.1:${server.address().port}${prefix}` }),
     close: () => new Promise((resolve) => {
-      server.close(resolve);
+      server.close(() => {
+        trace?.close();
+        resolve();
+      });
       server.closeAllConnections();
     }),
   };

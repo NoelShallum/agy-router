@@ -16,6 +16,7 @@ const HELP = `AGY Router adds external and local models to Antigravity CLI.
   agy-router doctor                    Check the CLI and model configuration
   agy-router [agy arguments]           Start Antigravity with your routed models
   agy-router --gateway-only [args]     Start with external and local models only
+  agy-router --trace-file FILE [args]  Record external requests and provider errors
   agy-router -- [agy arguments]        Forward a command directly to Antigravity
   agy-router install | uninstall       Manage the per-user launcher
 
@@ -72,6 +73,25 @@ function showRoutes(models) {
   }
 }
 
+function launchOptions(args) {
+  const options = {};
+  let index = 0;
+  while (index < args.length) {
+    if (args[index] === "--gateway-only") {
+      options.gatewayOnly = true;
+    } else if (args[index] === "--trace-file") {
+      const filename = args[++index];
+      if (!filename || filename.startsWith("-")) throw new Error("Pass a filename after --trace-file.");
+      options.traceFile = filename;
+    } else {
+      break;
+    }
+    index++;
+  }
+  if (args[index] === "--") index++;
+  return { args: args.slice(index), options };
+}
+
 async function main([command, ...args]) {
   if (command === "help" || command === "--help" || command === "-h") {
     console.log(HELP);
@@ -106,9 +126,8 @@ async function main([command, ...args]) {
     if (command === "install") console.log(`Installed ${installLauncher()}`);
     else console.log(`Removed ${uninstallLauncher()}`);
   } else {
-    const gatewayOnly = command === "--gateway-only";
-    const forwarded = command === undefined || command === "--" ? args : [command, ...args];
-    process.exitCode = await launchAntigravity(gatewayOnly ? args : forwarded, listModels(), { gatewayOnly });
+    const forwarded = launchOptions(command === undefined ? args : [command, ...args]);
+    process.exitCode = await launchAntigravity(forwarded.args, listModels(), forwarded.options);
   }
 }
 

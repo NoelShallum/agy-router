@@ -9,6 +9,7 @@ import { startGateway } from "../src/gateway.mjs";
 
 const nativeModel = "gemini-4-neon";
 const externalModel = "opencode-go/deepseek-v4.1-flash";
+const externalPro = "opencode-go/deepseek-v4-pro";
 const upstreamGoogle = "https://daily-cloudcode-pa.googleapis.com";
 
 test("one signed-in catalog routes native, external, and tool turns with separate credentials", async (t) => {
@@ -45,9 +46,18 @@ test("one signed-in catalog routes native, external, and tool turns with separat
     tieredModelIds: { pro: nativeModel },
     agentModelSorts: [{ groups: [{ modelIds: [nativeModel] }] }],
   };
+  const experiments = {
+    flags: [
+      { name: "keep-native-setting", boolValue: true },
+      {
+        name: "orchestrator-model-roles",
+        stringValue: JSON.stringify({ orchestrators: [nativeModel], executors: ["gemini-4-helium"], extra: "keep" }),
+      },
+    ],
+  };
   const googleCalls = [];
   const googleReply = 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"Gemini reply"}]}}]}}\n\n';
-  const gateway = await startGateway([{
+  const flash = {
     id: externalModel,
     provider: "opencode-go",
     model: "deepseek-v4.1-flash",
@@ -55,11 +65,18 @@ test("one signed-in catalog routes native, external, and tool turns with separat
     endpoint: `http://127.0.0.1:${provider.address().port}/v1/chat/completions`,
     maxOutput: 8192,
     tokenField: "max_tokens",
+  };
+  const gateway = await startGateway([flash, {
+    ...flash,
+    id: externalPro,
+    model: "deepseek-v4-pro",
+    key: "fixture-pro-key",
   }], {
     cloudCodeOrigin: upstreamGoogle,
     fetchGoogle: async (url, options) => {
       googleCalls.push({ url, ...options });
       if (url.endsWith(":fetchAvailableModels")) return Response.json(catalog);
+      if (url.endsWith(":listExperiments")) return Response.json(experiments);
       return new Response(googleReply, { headers: { "content-type": "text/event-stream" } });
     },
   });
@@ -75,11 +92,19 @@ test("one signed-in catalog routes native, external, and tool turns with separat
 
   const listed = await (await call("fetchAvailableModels", {})).json();
   const id = cloudCodeModelId(externalModel);
+  const proId = cloudCodeModelId(externalPro);
   assert.deepEqual(listed.models[nativeModel], catalog.models[nativeModel]);
   assert.deepEqual(listed.tieredModelIds, catalog.tieredModelIds);
-  assert.deepEqual(listed.agentModelSorts[0].groups[0].modelIds, [nativeModel, id]);
+  assert.deepEqual(listed.agentModelSorts[0].groups[0].modelIds, [nativeModel, id, proId]);
   assert.equal(listed.models[id].model, "MODEL_PLACEHOLDER_M409");
   assert.equal(listed.models[id].displayName, externalModel);
+  const roles = await (await call("listExperiments", {})).json();
+  assert.deepEqual(roles.flags[0], experiments.flags[0]);
+  assert.deepEqual(JSON.parse(roles.flags[1].stringValue), {
+    orchestrators: [nativeModel, id, proId],
+    executors: ["gemini-4-helium", id, proId],
+    extra: "keep",
+  });
 
   const history = [{ role: "user", parts: [{ text: "Read the note." }] }];
   const nativeBody = gzipSync(JSON.stringify({
@@ -88,19 +113,30 @@ test("one signed-in catalog routes native, external, and tool turns with separat
   }));
   const native = await call("streamGenerateContent?alt=sse", nativeBody, { "content-encoding": "gzip" });
   assert.equal(await native.text(), googleReply);
-  assert.equal(googleCalls[1].url, upstreamGoogle + "/v1internal:streamGenerateContent?alt=sse");
-  assert.equal(googleCalls[1].headers.get("authorization"), headers.authorization);
-  assert.deepEqual(googleCalls[1].body, nativeBody);
+  assert.equal(googleCalls[2].url, upstreamGoogle + "/v1internal:streamGenerateContent?alt=sse");
+  assert.equal(googleCalls[2].headers.get("authorization"), headers.authorization);
+  assert.deepEqual(googleCalls[2].body, nativeBody);
 
   const envelope = {
     model: `projects/mock-project/locations/global/publishers/google/models/${id}`,
     project: "mock-project",
     request: {
       contents: history,
-      tools: [{ functionDeclarations: [{ name: "read_file", parameters: {
-        type: "OBJECT",
-        properties: { Path: { type: "STRING" } },
-      } }] }],
+      tools: [{ functionDeclarations: [
+        { name: "read_file", parameters: { type: "OBJECT", properties: { Path: { type: "STRING", minLength: "1" } } } },
+        { name: "update_steps", parametersJsonSchema: {
+          type: "object",
+          properties: {
+            steps: { type: "array", maxItems: "12", items: {
+              type: "object",
+              properties: {
+                label: { anyOf: [{ type: "string", minLength: "1", enum: ["12"], default: "12" }, { type: "null" }] },
+              },
+            } },
+          },
+          additionalProperties: false,
+        } },
+      ] }],
     },
   };
   const external = await call("streamGenerateContent?alt=sse", envelope);
@@ -114,7 +150,10 @@ test("one signed-in catalog routes native, external, and tool turns with separat
   assert.equal(calls[0].headers["x-goog-user-project"], undefined);
   assert.equal(calls[0].body.project, undefined);
   assert.equal(calls[0].body.model, "deepseek-v4.1-flash");
-  assert.equal(calls[0].body.tools[0].function.parameters.properties.Path.type, "string");
+  assert.deepEqual(calls[0].body.tools[0].function.parameters.properties.Path, { type: "string", minLength: 1 });
+  const steps = calls[0].body.tools[1].function.parameters.properties.steps;
+  assert.equal(steps.maxItems, 12);
+  assert.deepEqual(steps.items.properties.label.anyOf[0], { type: "string", minLength: 1, enum: ["12"], default: "12" });
 
   history.push(
     { role: "model", parts: [{ functionCall }] },
@@ -124,12 +163,37 @@ test("one signed-in catalog routes native, external, and tool turns with separat
   assert.equal((await followup.json()).response.candidates[0].content.parts[0].text, "DeepSeek reply");
   assert.equal(calls[1].body.messages.at(-1).tool_call_id, "call_1");
   assert.match(calls[1].body.messages.at(-1).content, /fixture note/);
+  const proReply = await call("generateContent", { ...envelope, model: proId });
+  assert.equal(proReply.status, 200);
+  assert.equal(calls[2].headers.authorization, "Bearer fixture-pro-key");
+  assert.equal(calls[2].body.model, "deepseek-v4-pro");
 
   assert.equal((await call("generateContent", { model: "agy-router-unknown" })).status, 404);
   assert.equal((await call("generateContent", envelope, { authorization: "" })).status, 401);
   assert.equal((await call("generateContent", envelope, { origin: "https://example.com" })).status, 403);
-  assert.equal(googleCalls.length, 2);
-  assert.equal(calls.length, 2);
+  assert.equal(calls[1].body.tools[1].function.parameters.properties.steps.maxItems, 12);
+  assert.equal(googleCalls.length, 3);
+  assert.equal(calls.length, 3);
+});
+
+test("external role registration preserves missing and empty account roles", async (t) => {
+  const experiments = {
+    flags: [{ name: "orchestrator-model-roles", string_value: JSON.stringify({ orchestrators: [], executors: [] }) }],
+  };
+  const route = { id: externalModel };
+  const gateway = await startGateway([route], {
+    cloudCodeOrigin: upstreamGoogle,
+    fetchGoogle: async () => Response.json(experiments),
+  });
+  t.after(() => gateway.close());
+  const getExperiments = async () => (await fetch(gateway.cloudCodeUrl + "/v1internal:listExperiments", {
+    method: "POST",
+    headers: { authorization: "Bearer fixture-google-oauth" },
+    body: "{}",
+  })).json();
+  assert.deepEqual(await getExperiments(), experiments);
+  experiments.flags = [{ name: "another-experiment", boolValue: true }];
+  assert.deepEqual(await getExperiments(), experiments);
 });
 
 test("Google authorization errors reach Antigravity and the native origin cannot be replaced by a provider", async (t) => {

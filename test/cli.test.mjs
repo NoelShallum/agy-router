@@ -66,6 +66,7 @@ test("launcher supplies only the session credential and retains the model routes
   const { cli, home, env } = fixture(t);
   env.FIXTURE_PROVIDER_KEY = "fixture-provider-secret";
   env.AGY_LLM_GATEWAY_MODELS = "different-gateway";
+  env.AGY_LLM_GATEWAY_TIER_PRO = "fixture";
   await cli("add", "custom", "provider-model", "--as", "fixture", "--base-url", "http://127.0.0.1:1", "--key-env", "FIXTURE_PROVIDER_KEY");
   const program = path.join(home, "inspect-env.mjs");
   writeFileSync(program, `
@@ -73,6 +74,7 @@ test("launcher supplies only the session credential and retains the model routes
     assert.equal(process.env.FIXTURE_PROVIDER_KEY, undefined);
     assert.equal(process.env.AGY_LLM_GATEWAY_MODELS, undefined);
     assert.equal(process.env.AGY_LLM_GATEWAY_WIRE_PROTOCOL, "openai");
+    assert.equal(process.env.AGY_LLM_GATEWAY_TIER_PRO, "fixture");
     const response = await fetch(process.env.AGY_LLM_GATEWAY_URL + "/v1/models", {
       headers: { authorization: "Bearer " + process.env.AGY_LLM_GATEWAY_API_KEY },
     });

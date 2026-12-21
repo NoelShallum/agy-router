@@ -129,6 +129,38 @@ requests use the configured provider's endpoint and API key. Closing the
 session stops its router. Model availability and billing follow your provider
 account. [Antigravity gateway protocol](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#supported-wire-protocols)
 
+## Choose planner, executor, and subagent models
+
+With an Antigravity account that supports custom Orchestrator roles, start
+`agy-router` and open `/model`. Highlight **Orchestrator**, use the arrow keys
+to choose a planner, then press **Tab** to choose an executor. The role lists
+include the ready external routes alongside the models from your account.
+Choose a provider and model with tool-calling support for coding tasks.
+[Antigravity Orchestrator model selection](https://antigravity.google/docs/models/#orchestrator)
+
+In an external-only session, select a model for a subagent tier with
+Antigravity's gateway settings. This example runs the main agent on Flash and
+lets an invocation of the `pro` tier run on V4 Pro.
+[Antigravity gateway model tiers](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway)
+
+```bash
+AGY_LLM_GATEWAY_TIER_PRO=opencode-go/deepseek-v4-pro \
+  agy-router --gateway-only --model opencode-go/deepseek-v4.1-flash
+```
+
+## Inspect a provider error
+
+Run the failing prompt in a session with a trace file.
+
+```bash
+agy-router --trace-file ./agy-upstream.jsonl --model opencode-go/deepseek-v4.1-flash
+```
+
+The trace records the external Chat Completions JSON sent by the router and
+the matching HTTP status and error body. It creates a new file and redacts
+configured provider keys. Keep it private because request bodies include
+conversation text and tool results.
+
 ## Development
 
 ```sh

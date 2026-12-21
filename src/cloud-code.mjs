@@ -67,7 +67,34 @@ function mergeCatalog(catalog, routes) {
   if (!groups.length) {
     catalog.agentModelSorts = [{ displayName: "Models", groups: [{ modelIds: Object.keys(catalog.models) }] }];
   }
-  return catalog;
+  return ids;
+}
+
+function addOrchestratorModels(experiments, externalIds) {
+  const flags = experiments?.flags;
+  if (!Array.isArray(flags) || externalIds.length === 0) return false;
+  const flag = flags.find((entry) => entry?.name === "orchestrator-model-roles");
+  if (!flag) return false;
+  const field = typeof flag.stringValue === "string" ? "stringValue" : "string_value";
+  let roles;
+  try {
+    roles = JSON.parse(flag[field]);
+  } catch {
+    return false;
+  }
+  let changed = false;
+  for (const role of ["orchestrators", "executors"]) {
+    const current = roles?.[role];
+    // Existing role lists reflect the account's Orchestrator entitlement.
+    if (!Array.isArray(current) || !current.length || current.some((id) => typeof id !== "string")) continue;
+    for (const id of externalIds) {
+      if (current.includes(id)) continue;
+      current.push(id);
+      changed = true;
+    }
+  }
+  if (changed) flag[field] = JSON.stringify(roles);
+  return changed;
 }
 
 function forwardedHeaders(source) {
@@ -81,7 +108,7 @@ function forwardedHeaders(source) {
   return headers;
 }
 
-async function forwardGoogle(request, response, target, body, method, routes, fetchGoogle, signal) {
+async function forwardGoogle(request, response, target, body, method, registry, fetchGoogle, signal) {
   const headers = forwardedHeaders(request.headers);
   headers.set("accept-encoding", "identity");
   const upstream = await fetchGoogle(target, {
@@ -91,10 +118,28 @@ async function forwardGoogle(request, response, target, body, method, routes, fe
     redirect: "error",
     signal,
   });
-  if (method === "fetchAvailableModels" && upstream.ok && upstream.body) {
+  let original;
+  if (upstream.ok && upstream.body && (method === "fetchAvailableModels" || method === "listExperiments")) {
     const catalogBytes = await readBody(Readable.fromWeb(upstream.body), upstream.headers.get("content-length"));
-    json(response, upstream.status, mergeCatalog(parseJson(catalogBytes), routes));
-    return;
+    if (method === "fetchAvailableModels") {
+      const catalog = parseJson(catalogBytes);
+      registry.listed = mergeCatalog(catalog, registry.routes);
+      json(response, upstream.status, catalog);
+      return;
+    }
+    try {
+      const experiments = JSON.parse(catalogBytes);
+      // The CLI can fetch experiments before its model catalog. It resolves
+      // role IDs against the models available to the current session.
+      const externalIds = registry.listed ?? [...registry.routes.keys()].slice(0, PROFILE_SLOTS.length);
+      if (addOrchestratorModels(experiments, externalIds)) {
+        json(response, upstream.status, experiments);
+        return;
+      }
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    original = catalogBytes;
   }
   const replyHeaders = forwardedHeaders(upstream.headers);
   // Fetch already decodes the upstream entity.
@@ -102,13 +147,15 @@ async function forwardGoogle(request, response, target, body, method, routes, fe
   replyHeaders.delete("set-cookie");
   replyHeaders.set("cache-control", "no-store");
   response.writeHead(upstream.status, Object.fromEntries(replyHeaders));
-  if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), response);
+  if (original) response.end(original);
+  else if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), response);
   else response.end();
 }
 
 export function createCloudCodeHandler(models, { origin, complete, fetchGoogle = fetch }) {
   const upstream = googleOrigin(origin);
   const routes = new Map(models.map((model) => [cloudCodeModelId(model.id), model]));
+  const registry = { routes };
   return async (request, response, path) => {
     const pathname = path.split("?")[0];
     const rpc = /^\/v1internal:([a-zA-Z][a-zA-Z0-9]*)$/.exec(pathname)?.[1];
@@ -155,7 +202,7 @@ export function createCloudCodeHandler(models, { origin, complete, fetchGoogle =
         }
         if (id.startsWith(MODEL_PREFIX)) throw new RequestError(404, "This external model is unavailable in the current session.");
       }
-      await forwardGoogle(request, response, upstream + path, body, rpc, routes, fetchGoogle, controller.signal);
+      await forwardGoogle(request, response, upstream + path, body, rpc, registry, fetchGoogle, controller.signal);
     } finally {
       response.off("close", disconnect);
     }

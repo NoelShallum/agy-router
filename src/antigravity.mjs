@@ -6,6 +6,8 @@ import { cloudCodeModelId, googleOrigin } from "./cloud-code.mjs";
 import { startGateway } from "./gateway.mjs";
 import { modelKey } from "./models.mjs";
 
+const GATEWAY_TIERS = ["AGY_LLM_GATEWAY_TIER_FLASH", "AGY_LLM_GATEWAY_TIER_FLASH_LITE", "AGY_LLM_GATEWAY_TIER_PRO"];
+
 function executable(env) {
   return env.AGY_ROUTER_AGY_BIN || "agy";
 }
@@ -18,11 +20,22 @@ function childEnvironment(env, models) {
   }));
 }
 
-function gatewayEnvironment(env, models, gateway) {
+function gatewayEnvironment(env, models, available, gateway) {
   const childEnv = childEnvironment(env, models);
   const noProxy = [childEnv.NO_PROXY || childEnv.no_proxy, "127.0.0.1", "localhost"]
     .filter(Boolean)
     .join(",");
+  const tiers = {};
+  if (!gateway.cloudCodeUrl) {
+    for (const variable of GATEWAY_TIERS) {
+      const id = env[variable]?.trim();
+      if (!id) continue;
+      if (!available.some((model) => model.id === id)) {
+        throw new Error(`${variable} must name a ready model from agy-router routes.`);
+      }
+      tiers[variable] = id;
+    }
+  }
   return {
     ...childEnv,
     NO_PROXY: noProxy,
@@ -31,6 +44,7 @@ function gatewayEnvironment(env, models, gateway) {
       AGY_LLM_GATEWAY_URL: gateway.url,
       AGY_LLM_GATEWAY_API_KEY: gateway.key,
       AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
+      ...tiers,
     }),
   };
 }
@@ -77,7 +91,7 @@ function signedInArguments(args, models) {
   return forwarded;
 }
 
-export async function launchAntigravity(args, models, { env = process.env, gatewayOnly = false } = {}) {
+export async function launchAntigravity(args, models, { env = process.env, gatewayOnly = false, traceFile } = {}) {
   const lifecycle = args[0] === "login" || args[0] === "logout";
   const available = models
     .map((model) => ({ ...model, key: modelKey(model, env) }))
@@ -94,12 +108,12 @@ export async function launchAntigravity(args, models, { env = process.env, gatew
   const routed = !lifecycle && available.length > 0;
   const cloudCodeOrigin = routed && native ? googleOrigin(env.CLOUD_CODE_URL) : undefined;
   const forwarded = cloudCodeOrigin ? signedInArguments(args, available) : args;
-  const gateway = routed ? await startGateway(available, { cloudCodeOrigin }) : undefined;
+  const gateway = routed ? await startGateway(available, { cloudCodeOrigin, traceFile }) : undefined;
   const handlers = new Map();
   try {
     const child = spawn(executable(env), forwarded, {
       stdio: "inherit",
-      env: gateway ? gatewayEnvironment(env, models, gateway) : childEnvironment(env, models),
+      env: gateway ? gatewayEnvironment(env, models, available, gateway) : childEnvironment(env, models),
     });
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       const forward = () => child.kill(signal);

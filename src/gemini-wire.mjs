@@ -1,21 +1,45 @@
 import { RequestError } from "./http.mjs";
 
+const INTEGER_BOUNDS = ["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties", "minContains", "maxContains"];
+const NUMBER_BOUNDS = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"];
+const SCHEMA_MAPS = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"];
+const NESTED_SCHEMAS = [
+  "items", "prefixItems", "additionalItems", "additionalProperties", "unevaluatedItems", "unevaluatedProperties",
+  "propertyNames", "contains", "anyOf", "allOf", "oneOf", "not", "if", "then", "else",
+];
+const JSON_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+
 function contentText(parts) {
   if (parts.every((part) => part.type === "text")) return parts.map(({ text }) => text).join("");
   return parts;
 }
 
 function jsonSchema(schema) {
-  if (!schema || typeof schema !== "object") return { type: "object" };
-  const { type, properties, items, ...rest } = schema;
-  return {
-    ...rest,
-    ...(typeof type === "string" && { type: type.toLowerCase() }),
-    ...(properties && {
-      properties: Object.fromEntries(Object.entries(properties).map(([name, value]) => [name, jsonSchema(value)])),
-    }),
-    ...(items && { items: jsonSchema(items) }),
-  };
+  if (Array.isArray(schema)) return schema.map(jsonSchema);
+  if (!schema || typeof schema !== "object") return schema;
+  const result = { ...schema };
+  if (typeof result.type === "string") result.type = result.type.toLowerCase();
+
+  // Gemini's protobuf JSON represents integer schema constraints as strings.
+  // Limit conversion to schema keywords. Enum values, defaults, examples and
+  // property names keep their original types.
+  for (const fields of [INTEGER_BOUNDS, NUMBER_BOUNDS]) {
+    for (const field of fields) {
+      const value = result[field];
+      if (typeof value !== "string" || !JSON_NUMBER.test(value)) continue;
+      const number = Number(value);
+      if (fields === INTEGER_BOUNDS ? Number.isSafeInteger(number) : Number.isFinite(number)) result[field] = number;
+    }
+  }
+  for (const field of SCHEMA_MAPS) {
+    if (result[field] && typeof result[field] === "object" && !Array.isArray(result[field])) {
+      result[field] = Object.fromEntries(Object.entries(result[field]).map(([name, child]) => [name, jsonSchema(child)]));
+    }
+  }
+  for (const field of NESTED_SCHEMAS) {
+    if (Object.hasOwn(result, field)) result[field] = jsonSchema(result[field]);
+  }
+  return result;
 }
 
 export function chatRequest(input, stream) {
@@ -76,7 +100,7 @@ export function chatRequest(input, stream) {
   const tools = declarations.filter(({ name }) => !allowed?.length || allowed.includes(name))
     .map(({ name, description, parameters, parametersJsonSchema }) => ({
       type: "function",
-      function: { name, description, parameters: parametersJsonSchema ?? jsonSchema(parameters) },
+      function: { name, description, parameters: jsonSchema(parametersJsonSchema ?? parameters ?? { type: "object" }) },
     }));
   if (tools.length) {
     request.tools = tools;
