@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import test from "node:test";
+import { gzipSync } from "node:zlib";
+
+import { cloudCodeModelId } from "../src/cloud-code.mjs";
+import { startGateway } from "../src/gateway.mjs";
+
+const nativeModel = "gemini-4-neon";
+const externalModel = "opencode-go/deepseek-v4.1-flash";
+const upstreamGoogle = "https://daily-cloudcode-pa.googleapis.com";
+
+test("one signed-in catalog routes native, external, and tool turns with separate credentials", async (t) => {
+  const calls = [];
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    calls.push({ headers: request.headers, body });
+    if (!body.stream) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ choices: [{ message: { content: "DeepSeek reply" }, finish_reason: "stop" }] }));
+      return;
+    }
+    const events = [
+      { choices: [{ delta: { content: "Checking " } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1", function: { name: "read_file", arguments: '{"Path":' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"note.txt"}' } }] }, finish_reason: "tool_calls" }] },
+      { choices: [], usage: { prompt_tokens: 13, completion_tokens: 6, total_tokens: 19 } },
+    ];
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const event of events) response.write(`data: ${JSON.stringify(event)}\n\n`);
+    response.end("data: [DONE]\n\n");
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => new Promise((resolve) => {
+    provider.close(resolve);
+    provider.closeAllConnections();
+  }));
+
+  const catalog = {
+    models: { [nativeModel]: { model: "MODEL_PLACEHOLDER_M408", displayName: "Gemini Neon", quotaInfo: { remainingFraction: 0.5 } } },
+    tieredModelIds: { pro: nativeModel },
+    agentModelSorts: [{ groups: [{ modelIds: [nativeModel] }] }],
+  };
+  const googleCalls = [];
+  const googleReply = 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"Gemini reply"}]}}]}}\n\n';
+  const gateway = await startGateway([{
+    id: externalModel,
+    provider: "opencode-go",
+    model: "deepseek-v4.1-flash",
+    key: "fixture-go-key",
+    endpoint: `http://127.0.0.1:${provider.address().port}/v1/chat/completions`,
+    maxOutput: 8192,
+    tokenField: "max_tokens",
+  }], {
+    cloudCodeOrigin: upstreamGoogle,
+    fetchGoogle: async (url, options) => {
+      googleCalls.push({ url, ...options });
+      if (url.endsWith(":fetchAvailableModels")) return Response.json(catalog);
+      return new Response(googleReply, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  t.after(() => gateway.close());
+  const headers = { authorization: "Bearer fixture-google-oauth", "content-type": "application/json", "x-goog-user-project": "mock-project" };
+  function call(method, body, additionalHeaders = {}) {
+    return fetch(`${gateway.cloudCodeUrl}/v1internal:${method}`, {
+      method: "POST",
+      headers: { ...headers, ...additionalHeaders },
+      body: Buffer.isBuffer(body) ? body : JSON.stringify(body),
+    });
+  }
+
+  const listed = await (await call("fetchAvailableModels", {})).json();
+  const id = cloudCodeModelId(externalModel);
+  assert.deepEqual(listed.models[nativeModel], catalog.models[nativeModel]);
+  assert.deepEqual(listed.tieredModelIds, catalog.tieredModelIds);
+  assert.deepEqual(listed.agentModelSorts[0].groups[0].modelIds, [nativeModel, id]);
+  assert.equal(listed.models[id].model, "MODEL_PLACEHOLDER_M409");
+  assert.equal(listed.models[id].displayName, externalModel);
+
+  const history = [{ role: "user", parts: [{ text: "Read the note." }] }];
+  const nativeBody = gzipSync(JSON.stringify({
+    model: `projects/mock-project/locations/global/publishers/google/models/${nativeModel}`,
+    request: { contents: history },
+  }));
+  const native = await call("streamGenerateContent?alt=sse", nativeBody, { "content-encoding": "gzip" });
+  assert.equal(await native.text(), googleReply);
+  assert.equal(googleCalls[1].url, upstreamGoogle + "/v1internal:streamGenerateContent?alt=sse");
+  assert.equal(googleCalls[1].headers.get("authorization"), headers.authorization);
+  assert.deepEqual(googleCalls[1].body, nativeBody);
+
+  const envelope = {
+    model: `projects/mock-project/locations/global/publishers/google/models/${id}`,
+    project: "mock-project",
+    request: {
+      contents: history,
+      tools: [{ functionDeclarations: [{ name: "read_file", parameters: {
+        type: "OBJECT",
+        properties: { Path: { type: "STRING" } },
+      } }] }],
+    },
+  };
+  const external = await call("streamGenerateContent?alt=sse", envelope);
+  const events = (await external.text()).split("\n").filter((line) => line.startsWith("data: "))
+    .map((line) => JSON.parse(line.slice(6)).response);
+  assert.equal(events[0].candidates[0].content.parts[0].text, "Checking ");
+  const functionCall = events[1].candidates[0].content.parts[0].functionCall;
+  assert.deepEqual(functionCall, { name: "read_file", args: { Path: "note.txt" }, id: "call_1" });
+  assert.equal(events[2].usageMetadata.totalTokenCount, 19);
+  assert.equal(calls[0].headers.authorization, "Bearer fixture-go-key");
+  assert.equal(calls[0].headers["x-goog-user-project"], undefined);
+  assert.equal(calls[0].body.project, undefined);
+  assert.equal(calls[0].body.model, "deepseek-v4.1-flash");
+  assert.equal(calls[0].body.tools[0].function.parameters.properties.Path.type, "string");
+
+  history.push(
+    { role: "model", parts: [{ functionCall }] },
+    { role: "user", parts: [{ functionResponse: { name: "read_file", response: { content: "fixture note" } } }] },
+  );
+  const followup = await call("generateContent", envelope);
+  assert.equal((await followup.json()).response.candidates[0].content.parts[0].text, "DeepSeek reply");
+  assert.equal(calls[1].body.messages.at(-1).tool_call_id, "call_1");
+  assert.match(calls[1].body.messages.at(-1).content, /fixture note/);
+
+  assert.equal((await call("generateContent", { model: "agy-router-unknown" })).status, 404);
+  assert.equal((await call("generateContent", envelope, { authorization: "" })).status, 401);
+  assert.equal((await call("generateContent", envelope, { origin: "https://example.com" })).status, 403);
+  assert.equal(googleCalls.length, 2);
+  assert.equal(calls.length, 2);
+});
+
+test("Google authorization errors reach Antigravity and the native origin cannot be replaced by a provider", async (t) => {
+  const fetchGoogle = async () => Response.json({ error: { code: 403, message: "Account access required." } }, { status: 403 });
+  const gateway = await startGateway([], { cloudCodeOrigin: upstreamGoogle, fetchGoogle });
+  t.after(() => gateway.close());
+  const reply = await fetch(`${gateway.cloudCodeUrl}/v1internal:fetchAvailableModels`, {
+    method: "POST",
+    headers: { authorization: "Bearer fixture-google-oauth" },
+    body: "{}",
+  });
+  assert.equal(reply.status, 403);
+  assert.equal((await reply.json()).error.message, "Account access required.");
+  await assert.rejects(startGateway([], { cloudCodeOrigin: "https://example.com" }), /Antigravity Google endpoint/);
+});

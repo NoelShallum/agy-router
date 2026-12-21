@@ -1,0 +1,163 @@
+import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+
+import { chatRequest, geminiResponse, geminiStream } from "./gemini-wire.mjs";
+import { json, parseJson, readBody, RequestError } from "./http.mjs";
+
+const GOOGLE_ORIGINS = new Set([
+  "https://daily-cloudcode-pa.googleapis.com",
+  "https://cloudcode-pa.googleapis.com",
+  "https://daily-cloudcode-pa.sandbox.googleapis.com",
+]);
+const MODEL_PREFIX = "agy-router-";
+// Cloud Code pairs a selectable model key with an Antigravity model-profile enum.
+// Use profile-backed slots that are absent from the account's own catalog.
+const PROFILE_SLOTS = [408, 409, 410, 411, 412, 413, 420, 421, 429, 430, 431, 124, 317, 26, 35, 148];
+const GENERATION = new Set(["generateContent", "streamGenerateContent", "countTokens"]);
+const HOP_HEADERS = [
+  "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
+  "trailer", "transfer-encoding", "upgrade",
+];
+
+export function googleOrigin(value) {
+  const endpoint = (value || GOOGLE_ORIGINS.values().next().value).replace(/\/$/, "");
+  if (!GOOGLE_ORIGINS.has(endpoint)) {
+    throw new Error("Signed-in routing requires CLOUD_CODE_URL to use an Antigravity Google endpoint.");
+  }
+  return endpoint;
+}
+
+export function cloudCodeModelId(id) {
+  const name = id.replace(/[^a-z0-9-]+/g, "-").slice(0, 64);
+  const suffix = createHash("sha256").update(id).digest("hex").slice(0, 12);
+  return `${MODEL_PREFIX}${name}-${suffix}`;
+}
+
+function mergeCatalog(catalog, routes) {
+  if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
+    throw new RequestError(502, "Google returned an unreadable model catalog.");
+  }
+  const native = catalog.models ?? {};
+  const occupied = new Set(Object.values(native).map((entry) => entry?.model));
+  const slots = PROFILE_SLOTS.filter((slot) => !occupied.has(1000 + slot) && !occupied.has(`MODEL_PLACEHOLDER_M${slot}`));
+  const entries = {};
+  for (const [id, route] of routes) {
+    if (Object.hasOwn(native, id)) continue;
+    const slot = slots.shift();
+    if (slot === undefined) break;
+    entries[id] = {
+      model: `MODEL_PLACEHOLDER_M${slot}`,
+      displayName: route.id,
+      maxTokens: Math.max(131072, route.maxOutput + 65536),
+      maxOutputTokens: route.maxOutput,
+      tokenizerType: "LLAMA_WITH_SPECIAL",
+      apiProvider: "API_PROVIDER_GOOGLE_GEMINI",
+      modelProvider: "MODEL_PROVIDER_GOOGLE",
+    };
+  }
+  const ids = Object.keys(entries);
+  catalog.models = { ...native, ...entries };
+
+  // Keep the account's default, tiers, and picker groups. Add external IDs to
+  // the existing sorts so they can be selected from the same conversation.
+  const groups = (catalog.agentModelSorts || []).flatMap((sort) =>
+    sort?.groups?.find((group) => Array.isArray(group?.modelIds)) || []);
+  for (const group of groups) group.modelIds = [...new Set([...group.modelIds, ...ids])];
+  if (!groups.length) {
+    catalog.agentModelSorts = [{ displayName: "Models", groups: [{ modelIds: Object.keys(catalog.models) }] }];
+  }
+  return catalog;
+}
+
+function forwardedHeaders(source) {
+  const headers = new Headers(source);
+  const connection = headers.get("connection") || "";
+  for (const name of [...HOP_HEADERS, ...connection.split(",").map((name) => name.trim()).filter(Boolean)]) {
+    headers.delete(name);
+  }
+  headers.delete("content-length");
+  headers.delete("host");
+  return headers;
+}
+
+async function forwardGoogle(request, response, target, body, method, routes, fetchGoogle, signal) {
+  const headers = forwardedHeaders(request.headers);
+  headers.set("accept-encoding", "identity");
+  const upstream = await fetchGoogle(target, {
+    method: request.method,
+    headers,
+    ...(body && { body }),
+    redirect: "error",
+    signal,
+  });
+  if (method === "fetchAvailableModels" && upstream.ok && upstream.body) {
+    const catalogBytes = await readBody(Readable.fromWeb(upstream.body), upstream.headers.get("content-length"));
+    json(response, upstream.status, mergeCatalog(parseJson(catalogBytes), routes));
+    return;
+  }
+  const replyHeaders = forwardedHeaders(upstream.headers);
+  // Fetch already decodes the upstream entity.
+  replyHeaders.delete("content-encoding");
+  replyHeaders.delete("set-cookie");
+  replyHeaders.set("cache-control", "no-store");
+  response.writeHead(upstream.status, Object.fromEntries(replyHeaders));
+  if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), response);
+  else response.end();
+}
+
+export function createCloudCodeHandler(models, { origin, complete, fetchGoogle = fetch }) {
+  const upstream = googleOrigin(origin);
+  const routes = new Map(models.map((model) => [cloudCodeModelId(model.id), model]));
+  return async (request, response, path) => {
+    const pathname = path.split("?")[0];
+    const rpc = /^\/v1internal:([a-zA-Z][a-zA-Z0-9]*)$/.exec(pathname)?.[1];
+    const operation = /^\/v1internal\/operations\/[a-zA-Z0-9_./-]+$/.test(pathname) &&
+      !pathname.split("/").some((segment) => segment === "." || segment === "..");
+    if (!(rpc && request.method === "POST") && !(operation && request.method === "GET")) {
+      throw new RequestError(404, "Unknown Antigravity API endpoint.");
+    }
+    if (!/^Bearer [^\s,]+$/i.test(request.headers.authorization || "")) {
+      throw new RequestError(401, "Sign in with agy login.");
+    }
+    const controller = new AbortController();
+    const disconnect = () => {
+      if (!response.writableFinished) controller.abort();
+    };
+    response.once("close", disconnect);
+    try {
+      const body = rpc && await readBody(request);
+      if (GENERATION.has(rpc)) {
+        const envelope = parseJson(body, request.headers["content-encoding"]);
+        const model = envelope?.model ?? envelope?.request?.model;
+        const id = typeof model === "string" ? model.split("/").at(-1) : "";
+        const route = routes.get(id);
+        if (route) {
+          const input = envelope.request ?? envelope;
+          if (rpc === "countTokens") {
+            const bytes = Buffer.byteLength(JSON.stringify(input));
+            json(response, 200, { totalTokens: Math.ceil(bytes / 4) });
+            return;
+          }
+          const stream = rpc === "streamGenerateContent";
+          const reply = await complete(chatRequest(input, stream), route, controller.signal);
+          if (stream) {
+            if (!reply.body || !reply.headers.get("content-type")?.includes("text/event-stream")) {
+              await reply.body?.cancel();
+              throw new RequestError(502, "The provider did not return a streaming completion.");
+            }
+            response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+            await pipeline(Readable.from(geminiStream(reply.body)), response);
+          } else {
+            json(response, 200, { response: geminiResponse(await reply.json()) });
+          }
+          return;
+        }
+        if (id.startsWith(MODEL_PREFIX)) throw new RequestError(404, "This external model is unavailable in the current session.");
+      }
+      await forwardGoogle(request, response, upstream + path, body, rpc, routes, fetchGoogle, controller.signal);
+    } finally {
+      response.off("close", disconnect);
+    }
+  };
+}

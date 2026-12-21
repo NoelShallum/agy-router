@@ -1,8 +1,9 @@
 # AGY Router
 
-Add external and local models directly to Google Antigravity CLI (`agy`).
-Choose a provider and a model ID, then open an Antigravity session with
-streaming and built-in tools.
+Use your Google Antigravity models alongside external and local models in
+the Antigravity CLI (`agy`). AGY Router selects the provider for each request
+using the model ID and carries streaming responses and tool calls back to
+the same session.
 
 ## Install
 
@@ -30,6 +31,19 @@ $agyRouter = Join-Path $env:LOCALAPPDATA 'agy-router\bin\agy-router.cmd'
 
 Use `& $agyRouter` in place of `agy-router` for the examples below. You can also
 run `node bin/agy-router.mjs` directly from the checkout.
+
+## Sign in to use your Google models
+
+Use Antigravity CLI 1.6 or newer and sign in once with `agy login`. Over SSH,
+use `agy login --no-browser`. Model availability follows your Google account.
+[Antigravity sign-in](https://antigravity.google/docs/install/?tab=cli)
+
+Once you add a provider key, `agy-router models` shows Google and external
+models together. Start `agy-router` and use `/model` to switch within the
+conversation. Signed-in routing uses Antigravity's Cloud Code endpoint
+override and is experimental. For an external-only session, use
+`agy-router --gateway-only`. This mode also works with older CLI versions
+and while signed out.
 
 ## Add models
 
@@ -109,10 +123,11 @@ agy-router uninstall
 
 `doctor` checks your installed CLI, model routes, and key availability locally.
 The configuration directory stores model IDs, endpoints, and environment
-variable names. The launcher runs a private loopback gateway for each session
-and forwards requests directly to your selected provider. Closing the session
-stops its gateway. Model availability and billing follow your provider account.
-[Antigravity gateway protocol](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#supported-wire-protocols)
+variable names. The launcher runs a private loopback router for each session.
+Google requests use the CLI's existing sign-in and go to Google. External
+requests use the configured provider's endpoint and API key. Closing the
+session stops its router. Model availability and billing follow your provider
+account. [Antigravity gateway protocol](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#supported-wire-protocols)
 
 ## Development
 
@@ -121,5 +136,6 @@ npm test
 AGY_ROUTER_TEST_BIN="$(command -v agy)" npm test
 ```
 
-The optional check runs the official CLI against a local mock provider and
-exercises model discovery, streaming, and a built-in tool call.
+The tests verify signed-in catalog merging, native passthrough, and external
+tool turns with mock responses. The optional CLI check exercises model
+discovery, streaming, and a built-in tool call against a local mock provider.

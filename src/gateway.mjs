@@ -5,20 +5,10 @@ import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const MAX_BODY_BYTES = 16 * 1024 * 1024;
+import { createCloudCodeHandler } from "./cloud-code.mjs";
+import { json, parseJson, readBody, RequestError } from "./http.mjs";
+
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-
-class RequestError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
-
-function json(response, status, payload) {
-  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
-  response.end(JSON.stringify(payload));
-}
 
 function authorized(value, expected) {
   if (typeof value !== "string") return false;
@@ -29,22 +19,7 @@ function authorized(value, expected) {
 async function readTurn(request) {
   const mediaType = request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
   if (mediaType !== "application/json") throw new RequestError(415, "Use application/json.");
-  if (Number(request.headers["content-length"]) > MAX_BODY_BYTES) {
-    throw new RequestError(413, "This request exceeds the 16 MiB limit.");
-  }
-  const chunks = [];
-  let length = 0;
-  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    length += chunk.length;
-    if (length > MAX_BODY_BYTES) throw new RequestError(413, "This request exceeds the 16 MiB limit.");
-    chunks.push(chunk);
-  }
-  let body;
-  try {
-    body = JSON.parse(Buffer.concat(chunks));
-  } catch {
-    throw new RequestError(400, "Enter valid JSON.");
-  }
+  const body = parseJson(await readBody(request));
   if (typeof body?.model !== "string" || !Array.isArray(body.messages)) {
     throw new RequestError(400, "Provide a model and messages.");
   }
@@ -69,38 +44,43 @@ function providerPayload(body, model) {
   return payload;
 }
 
+async function complete(body, model, sessionId, signal) {
+  let upstream;
+  try {
+    upstream = await fetch(model.endpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: body.stream ? "text/event-stream" : "application/json",
+        ...(model.key && { authorization: `Bearer ${model.key}` }),
+        ...(model.provider === "opencode-go" && {
+          "user-agent": `agy-router/${version}`,
+          "x-opencode-session": sessionId,
+        }),
+      },
+      body: JSON.stringify(providerPayload(body, model)),
+      redirect: "error",
+      signal,
+    });
+  } catch {
+    signal.throwIfAborted();
+    throw new RequestError(502, `Could not reach the endpoint for ${model.id}.`);
+  }
+  if (!upstream.ok) {
+    await upstream.body?.cancel();
+    const error = new RequestError(upstream.status, `The provider for ${model.id} returned HTTP ${upstream.status}.`);
+    error.retryAfter = upstream.headers.get("retry-after");
+    throw error;
+  }
+  return upstream;
+}
+
 async function relay(response, body, model, sessionId) {
   const controller = new AbortController();
   const disconnect = () => controller.abort();
   response.once("close", disconnect);
   try {
-    let upstream;
-    try {
-      upstream = await fetch(model.endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: body.stream ? "text/event-stream" : "application/json",
-          ...(model.key && { authorization: `Bearer ${model.key}` }),
-          ...(model.provider === "opencode-go" && {
-            "user-agent": `agy-router/${version}`,
-            "x-opencode-session": sessionId,
-          }),
-        },
-        body: JSON.stringify(providerPayload(body, model)),
-        redirect: "error",
-        signal: controller.signal,
-      });
-    } catch {
-      if (controller.signal.aborted) return;
-      throw new RequestError(502, `Could not reach the endpoint for ${model.id}.`);
-    }
-    if (!upstream.ok) {
-      await upstream.body?.cancel();
-      const retryAfter = upstream.headers.get("retry-after");
-      if (retryAfter) response.setHeader("retry-after", retryAfter);
-      throw new RequestError(upstream.status, `The provider for ${model.id} returned HTTP ${upstream.status}.`);
-    }
+    const upstream = await complete(body, model, sessionId, controller.signal);
     response.writeHead(upstream.status, {
       "content-type": upstream.headers.get("content-type") || "application/json",
       "cache-control": "no-store",
@@ -112,15 +92,29 @@ async function relay(response, body, model, sessionId) {
   }
 }
 
-export async function startGateway(models) {
+export async function startGateway(models, { cloudCodeOrigin, fetchGoogle } = {}) {
   const routes = new Map(models.map((model) => [model.id, model]));
   const key = randomBytes(32).toString("base64url");
   const sessionId = randomUUID();
   const authorization = Buffer.from(`Bearer ${key}`);
+  const prefix = `/session/${key}`;
+  const handleCloudCode = cloudCodeOrigin && createCloudCodeHandler(models, {
+    origin: cloudCodeOrigin,
+    fetchGoogle,
+    complete: (body, model, signal) => complete(body, model, sessionId, signal),
+  });
   const server = createServer(async (request, response) => {
+    const cloudCode = handleCloudCode && request.url.startsWith(`${prefix}/`);
     try {
       if (request.headers.origin || request.headers["sec-fetch-site"]) {
         throw new RequestError(403, "The local gateway accepts requests from the CLI.");
+      }
+      if (cloudCode) {
+        if (request.headers.host !== `127.0.0.1:${server.address().port}`) {
+          throw new RequestError(403, "Use the local gateway address.");
+        }
+        await handleCloudCode(request, response, request.url.slice(prefix.length));
+        return;
       }
       if (!authorized(request.headers.authorization, authorization)) {
         throw new RequestError(401, "A gateway bearer token is required.");
@@ -147,9 +141,10 @@ export async function startGateway(models) {
       }
       const status = error instanceof RequestError ? error.status : 502;
       if (status === 413) response.setHeader("connection", "close");
+      if (error.retryAfter) response.setHeader("retry-after", error.retryAfter);
       json(response, status, {
         error: {
-          type: status >= 500 ? "server_error" : "invalid_request_error",
+          ...(cloudCode ? { code: status } : { type: status >= 500 ? "server_error" : "invalid_request_error" }),
           message: error instanceof RequestError ? error.message : "The gateway could not complete the request.",
         },
       });
@@ -160,6 +155,7 @@ export async function startGateway(models) {
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     key,
+    ...(handleCloudCode && { cloudCodeUrl: `http://127.0.0.1:${server.address().port}${prefix}` }),
     close: () => new Promise((resolve) => {
       server.close(resolve);
       server.closeAllConnections();

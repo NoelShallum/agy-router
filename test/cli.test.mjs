@@ -9,6 +9,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { cloudCodeModelId } from "../src/cloud-code.mjs";
+import { chatRequest, geminiStream } from "../src/gemini-wire.mjs";
+
 const run = promisify(execFile);
 const entry = fileURLToPath(new URL("../bin/agy-router.mjs", import.meta.url));
 
@@ -79,6 +82,40 @@ test("launcher supplies only the session credential and retains the model routes
   assert.equal((await cli("--", program)).stdout.trim(), "fixture");
 });
 
+test("a signed-in launcher selects the local Cloud Code router with the requested external model", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const { cli, home, env } = fixture(t);
+  const program = path.join(home, "signed-in-agy.mjs");
+  writeFileSync(program, `#!/usr/bin/env node
+    import assert from "node:assert/strict";
+    const args = process.argv.slice(2);
+    if (args[0] === "--version") {
+      console.log("1.6.1");
+    } else if (args[0] === "login") {
+      assert.equal(process.env.CLOUD_CODE_URL, undefined);
+      assert.equal(process.env.FIXTURE_PROVIDER_KEY, undefined);
+    } else {
+      assert.equal(process.env.FIXTURE_PROVIDER_KEY, undefined);
+      assert.equal(process.env.AGY_LLM_GATEWAY_URL, undefined);
+      assert.ok(args.includes("--no-server"));
+      assert.deepEqual(args.slice(1), ["--model", ${JSON.stringify(cloudCodeModelId("local/external"))}]);
+      const url = new URL(process.env.CLOUD_CODE_URL);
+      assert.equal(url.hostname, "127.0.0.1");
+      assert.match(url.pathname, /^\\/session\\/[a-zA-Z0-9_-]+$/);
+      const denial = await fetch(url.href + "/v1internal:fetchAvailableModels", { method: "POST" });
+      assert.equal(denial.status, 401);
+      console.log("signed-in routing selected");
+    }
+  `, { mode: 0o700 });
+  env.AGY_ROUTER_AGY_BIN = program;
+  delete env.CLOUD_CODE_URL;
+  env.FIXTURE_PROVIDER_KEY = "fixture-external-key";
+  await cli("add", "custom", "fixture", "--as", "local/external", "--base-url", "http://127.0.0.1:1", "--key-env", "FIXTURE_PROVIDER_KEY");
+  assert.match((await cli("--model", "local/external")).stdout, /signed-in routing selected/);
+  assert.equal((await cli("login", "--status")).stdout, "");
+});
+
 test("official Antigravity discovers a route and completes a tool turn", {
   skip: !process.env.AGY_ROUTER_TEST_BIN,
   timeout: 55000,
@@ -132,4 +169,73 @@ test("official Antigravity discovers a route and completes a tool turn", {
   const invocation = log.at(-1).messages.find((message) => message.tool_calls?.length);
   assert.equal(outcome.tool_call_id, invocation.tool_calls[0].id);
   assert.match(JSON.stringify(outcome.content), new RegExp(marker));
+});
+
+test("official Antigravity completes a tool turn through the Gemini wire adapter", {
+  skip: !process.env.AGY_ROUTER_TEST_BIN,
+  timeout: 35000,
+}, async (t) => {
+  const { home, env } = fixture(t, process.env.AGY_ROUTER_TEST_BIN);
+  const model = "gemini-wire-fixture";
+  const note = path.join(home, "note.txt");
+  writeFileSync(note, "GEMINI_WIRE_NOTE");
+  const calls = [];
+  const mock = createServer(async (request, response) => {
+    if (request.method === "GET") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ models: [{
+        name: "models/" + model,
+        displayName: model,
+        inputTokenLimit: 131072,
+        outputTokenLimit: 8192,
+        supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
+      }] }));
+      return;
+    }
+    if (request.url.includes(":countTokens")) {
+      response.end('{"totalTokens":100}');
+      return;
+    }
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const input = JSON.parse(body);
+    const chat = chatRequest(input.request ?? input, true);
+    calls.push(chat);
+    const outcome = chat.messages.find((message) => message.role === "tool");
+    const delta = outcome ? { content: "GEMINI_WIRE_OK" } : {
+      tool_calls: [{ index: 0, id: "call_wire_fixture", function: {
+        name: "read_file", arguments: JSON.stringify({ Path: note }),
+      } }],
+    };
+    const event = { choices: [{ delta, finish_reason: outcome ? "stop" : "tool_calls" }] };
+    const upstream = new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for await (const chunk of geminiStream(upstream.body)) {
+      // The enterprise GenAI gateway carries the same Gemini message shape
+      // without the Cloud Code response envelope.
+      response.write(`data: ${JSON.stringify(JSON.parse(chunk.slice(6)).response)}\n\n`);
+    }
+    response.end();
+  });
+  mock.listen(0, "127.0.0.1");
+  await once(mock, "listening");
+  t.after(() => new Promise((resolve) => {
+    mock.close(resolve);
+    mock.closeAllConnections();
+  }));
+  const turn = await run(process.env.AGY_ROUTER_TEST_BIN, [
+    "--mode", "plan", "--model", model, "--print-timeout", "15s", "-p", "Read the local note.",
+  ], {
+    cwd: home,
+    env: {
+      ...env,
+      AGY_LLM_GATEWAY_URL: `http://127.0.0.1:${mock.address().port}`,
+      AGY_LLM_GATEWAY_API_KEY: "fixture-key",
+      AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai",
+    },
+    timeout: 22000,
+  });
+  assert.match(turn.stdout, /GEMINI_WIRE_OK/);
+  assert.ok(calls[0].tools.some((tool) => tool.function.name === "read_file"));
+  assert.match(calls.at(-1).messages.find((message) => message.role === "tool").content, /GEMINI_WIRE_NOTE/);
 });

@@ -15,6 +15,7 @@ const HELP = `AGY Router adds external and local models to Antigravity CLI.
   agy-router config                    Show the model configuration directory
   agy-router doctor                    Check the CLI and model configuration
   agy-router [agy arguments]           Start Antigravity with your routed models
+  agy-router --gateway-only [args]     Start with external and local models only
   agy-router -- [agy arguments]        Forward a command directly to Antigravity
   agy-router install | uninstall       Manage the per-user launcher
 
@@ -105,8 +106,9 @@ async function main([command, ...args]) {
     if (command === "install") console.log(`Installed ${installLauncher()}`);
     else console.log(`Removed ${uninstallLauncher()}`);
   } else {
+    const gatewayOnly = command === "--gateway-only";
     const forwarded = command === undefined || command === "--" ? args : [command, ...args];
-    process.exitCode = await launchAntigravity(forwarded, listModels());
+    process.exitCode = await launchAntigravity(gatewayOnly ? args : forwarded, listModels(), { gatewayOnly });
   }
 }
 

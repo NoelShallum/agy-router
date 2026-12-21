@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { constants } from "node:os";
 
+import { cloudCodeModelId, googleOrigin } from "./cloud-code.mjs";
 import { startGateway } from "./gateway.mjs";
 import { modelKey } from "./models.mjs";
 
@@ -26,9 +27,11 @@ function gatewayEnvironment(env, models, gateway) {
     ...childEnv,
     NO_PROXY: noProxy,
     no_proxy: noProxy,
-    AGY_LLM_GATEWAY_URL: gateway.url,
-    AGY_LLM_GATEWAY_API_KEY: gateway.key,
-    AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
+    ...(gateway.cloudCodeUrl ? { CLOUD_CODE_URL: gateway.cloudCodeUrl } : {
+      AGY_LLM_GATEWAY_URL: gateway.url,
+      AGY_LLM_GATEWAY_API_KEY: gateway.key,
+      AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
+    }),
   };
 }
 
@@ -43,22 +46,60 @@ export function antigravityVersion(models, env = process.env) {
   return result.status === 0 ? (result.stdout || result.stderr).trim() : undefined;
 }
 
-export async function launchAntigravity(args, models, env = process.env) {
-  if (models.length === 0) throw new Error("Add a model with agy-router add before starting a session.");
+function signedIn(models, env) {
+  const version = antigravityVersion(models, env);
+  const match = /^v?(\d+)\.(\d+)\./.exec(version || "");
+  if (!match || Number(match[1]) < 1 || (Number(match[1]) === 1 && Number(match[2]) < 6)) return false;
+  return spawnSync(executable(env), ["login", "--status"], {
+    env: { ...childEnvironment(env, models), AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+    stdio: "ignore",
+    timeout: 5000,
+    windowsHide: true,
+  }).status === 0;
+}
+
+function signedInArguments(args, models) {
+  if (args[0] === "models") return args;
+  if (args.includes("--server")) throw new Error("Signed-in routing uses an embedded Antigravity session. Remove --server.");
+  const ids = new Map(models.map(({ id }) => [id, cloudCodeModelId(id)]));
+  const forwarded = args.includes("--no-server") ? [...args] : ["--no-server", ...args];
+  for (let index = 0; index < forwarded.length; index++) {
+    const argument = forwarded[index];
+    if (argument === "--") break;
+    if (argument === "--model") {
+      const id = forwarded[++index];
+      if (ids.has(id)) forwarded[index] = ids.get(id);
+    } else if (argument.startsWith("--model=")) {
+      const id = argument.slice("--model=".length);
+      if (ids.has(id)) forwarded[index] = `--model=${ids.get(id)}`;
+    }
+  }
+  return forwarded;
+}
+
+export async function launchAntigravity(args, models, { env = process.env, gatewayOnly = false } = {}) {
+  const lifecycle = args[0] === "login" || args[0] === "logout";
   const available = models
     .map((model) => ({ ...model, key: modelKey(model, env) }))
     .filter((model) => !model.keyEnv || model.key);
-  if (available.length === 0) {
+  const native = !lifecycle && !gatewayOnly && signedIn(models, env);
+  if (!lifecycle && !native && models.length === 0) {
+    throw new Error("Add a model with agy-router add before starting a session.");
+  }
+  if (!lifecycle && !native && available.length === 0) {
     const variables = [...new Set(models.map((model) => model.keyEnv))].join(", ");
     throw new Error(`Set a provider key in your current shell. Configured key variables are ${variables}.`);
   }
 
-  const gateway = await startGateway(available);
+  const routed = !lifecycle && available.length > 0;
+  const cloudCodeOrigin = routed && native ? googleOrigin(env.CLOUD_CODE_URL) : undefined;
+  const forwarded = cloudCodeOrigin ? signedInArguments(args, available) : args;
+  const gateway = routed ? await startGateway(available, { cloudCodeOrigin }) : undefined;
   const handlers = new Map();
   try {
-    const child = spawn(executable(env), args, {
+    const child = spawn(executable(env), forwarded, {
       stdio: "inherit",
-      env: gatewayEnvironment(env, models, gateway),
+      env: gateway ? gatewayEnvironment(env, models, gateway) : childEnvironment(env, models),
     });
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       const forward = () => child.kill(signal);
@@ -74,6 +115,6 @@ export async function launchAntigravity(args, models, env = process.env) {
     throw error;
   } finally {
     for (const [signal, handler] of handlers) process.off(signal, handler);
-    await gateway.close();
+    await gateway?.close();
   }
 }
