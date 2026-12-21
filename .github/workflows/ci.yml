@@ -4,12 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: github.event_name != 'schedule'
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -20,3 +24,20 @@ jobs:
         with:
           node-version: "24"
       - run: npm test
+
+  latest-antigravity:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Install the current stable Antigravity CLI
+        run: |
+          curl --fail --silent --show-error --location https://antigravity.google/cli/install.sh -o "$RUNNER_TEMP/install-antigravity.sh"
+          bash "$RUNNER_TEMP/install-antigravity.sh" --dir "$RUNNER_TEMP/antigravity-bin"
+          "$RUNNER_TEMP/antigravity-bin/agy" --version
+      - name: Test the current stable Antigravity CLI
+        run: AGY_ROUTER_TEST_BIN="$RUNNER_TEMP/antigravity-bin/agy" npm test

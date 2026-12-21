@@ -3,13 +3,16 @@ import { Readable } from "node:stream";
 
 import { deepSeekEfforts, reasoningEfforts } from "./effort.mjs";
 import { readBody } from "./http.mjs";
-import { completionsEndpoint, listModels, modelKey, PROVIDERS } from "./models.mjs";
+import { completionsEndpoint, listModels, modelKey, providerModelName, PROVIDERS } from "./models.mjs";
+import { redactCredentials } from "./upstream-trace.mjs";
 
 const NON_CHAT_TYPES = new Set([
   "audio", "decision", "embedding", "embeddings", "image", "moderation", "rerank", "speech", "transcription", "video",
 ]);
 const DISCOVERY_TIMEOUT = 10000;
+const REFRESH_MS = 60000;
 const DEFAULT_MAX_OUTPUT = 8192;
+const GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 
 function connectionId({ provider, endpoint, keyEnv }) {
   return JSON.stringify([provider, endpoint, keyEnv]);
@@ -43,7 +46,7 @@ function catalogUrl(connection) {
 }
 
 async function catalogEntries(connection, env, fetchModels) {
-  const url = catalogUrl(connection);
+  let url = catalogUrl(connection);
   const key = modelKey(connection, env);
   const headers = { accept: "application/json" };
   if (key && connection.provider === "anthropic") {
@@ -59,7 +62,14 @@ async function catalogEntries(connection, env, fetchModels) {
     const response = await fetchModels(url, { headers, redirect: "error", signal });
     if (!response.ok || !response.body) {
       await response.body?.cancel();
-      throw new Error(`HTTP ${response.status}`);
+      if (connection.provider === "gemini" && url.href !== GEMINI_MODELS_URL &&
+          !seenCursors.size && [404, 405, 501].includes(response.status)) {
+        url = new URL(GEMINI_MODELS_URL);
+        delete headers.authorization;
+        headers["x-goog-api-key"] = key;
+        continue;
+      }
+      throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
     }
     const bytes = await readBody(Readable.fromWeb(response.body));
     let body;
@@ -68,15 +78,21 @@ async function catalogEntries(connection, env, fetchModels) {
     } catch {
       throw new Error("the model list returned invalid JSON");
     }
-    if (!Array.isArray(body?.data)) throw new Error("the model list has no data array");
-    entries.push(...body.data);
-    if (body.has_more !== true && !body.next_cursor) return entries;
-    const cursor = body.next_cursor ?? body.last_id ?? body.data.at(-1)?.id;
+    const geminiList = connection.provider === "gemini" && Array.isArray(body?.models);
+    const page = geminiList ? body.models.filter((model) => Array.isArray(model?.supportedGenerationMethods) &&
+      model.supportedGenerationMethods.includes("generateContent"))
+      .map((model) => ({ id: model.name, context_window: model.inputTokenLimit, max_output_tokens: model.outputTokenLimit }))
+      : body?.data;
+    if (!Array.isArray(page)) throw new Error("the model list has no model array");
+    entries.push(...page);
+    const nextPage = geminiList ? body.nextPageToken : body.next_cursor;
+    if (body.has_more !== true && !nextPage) return entries;
+    const cursor = nextPage ?? body.last_id ?? page.at(-1)?.id;
     if (typeof cursor !== "string" || !cursor || seenCursors.has(cursor)) {
       throw new Error("the provider repeated or omitted a model list cursor");
     }
     seenCursors.add(cursor);
-    const parameter = body.next_cursor ? "cursor" : connection.provider === "anthropic" ? "after_id" : "after";
+    const parameter = geminiList ? "pageToken" : body.next_cursor ? "cursor" : connection.provider === "anthropic" ? "after_id" : "after";
     url.searchParams.set(parameter, cursor);
   }
 }
@@ -86,6 +102,7 @@ function isChatModel(entry, provider) {
   if (NON_CHAT_TYPES.has(entry.type)) return false;
   const output = entry.modalities?.output ?? entry.architecture?.output_modalities;
   if (Array.isArray(output) && output.length && !output.includes("text")) return false;
+  if (provider === "gemini" && /^(?:gemini-embedding-|embedding-|text-embedding-)/i.test(entry.id)) return false;
   return provider !== "openai" || !/^(?:text-embedding-|dall-e-|gpt-image-|whisper-|tts-|omni-moderation-)/i.test(entry.id);
 }
 
@@ -119,18 +136,19 @@ function routeMetadata(entry, provider) {
   };
 }
 
-function discoveredAlias(connection, model, routes) {
+function discoveredAlias(connection, model, taken) {
   const prefix = connection.provider === "custom"
     ? `custom/${hash(connectionId(connection))}`
     : connection.provider;
   const candidate = `${prefix}/${model.toLowerCase()}`;
-  if (/^[a-z0-9][a-z0-9._:/~-]{0,159}$/.test(candidate) && !routes.has(candidate)) return candidate;
+  if (/^[a-z0-9][a-z0-9._:/~-]{0,159}$/.test(candidate) && !taken.has(candidate)) return candidate;
   const name = model.toLowerCase().replace(/[^a-z0-9._:/~-]/g, "-").slice(0, 105);
   return `${prefix}/${name}~${hash(JSON.stringify([connectionId(connection), model]))}`;
 }
 
-export async function discoverModels(env = process.env, { fetchModels = fetch, warn = console.error } = {}) {
-  const saved = listModels(env, { includeStarterModels: false });
+export async function discoverModels(env = process.env, {
+  fetchModels = fetch, warn = console.error, cached = new Map(), aliases = new Map(), saved = listModels(env),
+} = {}) {
   const routes = new Map(saved.map((model) => {
     const effortLevels = model.effortLevels ?? deepSeekEfforts(model.provider, model.model);
     return [model.id, { ...model, ...(effortLevels && { effortLevels }) }];
@@ -143,26 +161,32 @@ export async function discoverModels(env = process.env, { fetchModels = fetch, w
   }
   for (const model of saved) register(model);
 
+  const taken = new Set([...routes.keys(), ...aliases.values()]);
   const connections = activeConnections(saved, env);
   const catalogs = await Promise.allSettled(connections.map((connection) => catalogEntries(connection, env, fetchModels)));
   for (const [index, catalog] of catalogs.entries()) {
     const connection = connections[index];
     const identity = connectionId(connection);
+    const key = modelKey(connection, env);
+    let entries;
     if (catalog.status === "rejected") {
       const { hostname } = catalogUrl(connection);
       const reason = catalog.reason?.name === "TimeoutError" ? "request timed out" : catalog.reason?.message;
-      warn(`agy-router: model discovery for ${connection.provider} (${hostname}) failed: ${reason || "request failed"}.`);
-      if (connection.provider === "opencode-go" && connection.keyEnv === PROVIDERS["opencode-go"].keyEnv && !/^HTTP 40[13]$/.test(reason || "")) {
-        for (const model of listModels(env)) {
-          if (model.provider === "opencode-go" && !routes.has(model.id)) routes.set(model.id, model);
-        }
-      }
-      continue;
+      warn(`agy-router: model discovery for ${connection.provider} (${hostname}) failed: ${redactCredentials(reason || "request failed", [key])}.`);
+      const previous = cached.get(identity);
+      if ([401, 403].includes(catalog.reason?.status) || previous?.key !== key) cached.delete(identity);
+      entries = cached.get(identity)?.entries ?? [];
+    } else {
+      entries = catalog.value;
+      cached.set(identity, { key, entries });
     }
-    for (const entry of catalog.value) {
+    for (const item of entries) {
+      if (typeof item?.id !== "string") continue;
+      const entry = { ...item, id: providerModelName(connection.provider, item.id) };
       if (!isChatModel(entry, connection.provider)) continue;
       const properties = routeMetadata(entry, connection.provider);
-      const existing = configured.get(JSON.stringify([identity, entry.id]));
+      const key = JSON.stringify([identity, entry.id]);
+      const existing = configured.get(key);
       if (existing) {
         for (const model of existing) {
           routes.set(model.id, {
@@ -173,10 +197,13 @@ export async function discoverModels(env = process.env, { fetchModels = fetch, w
         }
         continue;
       }
+      const id = aliases.get(key) ?? discoveredAlias(connection, entry.id, taken);
+      aliases.set(key, id);
+      taken.add(id);
       const model = {
         ...connection,
         ...properties,
-        id: discoveredAlias(connection, entry.id, routes),
+        id,
         model: entry.id,
         tokenField: entry.api?.responses && connection.provider === "opencode-go"
           ? "max_completion_tokens" : PROVIDERS[connection.provider]?.tokenField || "max_tokens",
@@ -187,4 +214,23 @@ export async function discoverModels(env = process.env, { fetchModels = fetch, w
     }
   }
   return [...routes.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function modelDiscovery(env = process.env, { refreshMs = REFRESH_MS, ...options } = {}) {
+  const cached = new Map();
+  const aliases = new Map();
+  const saved = listModels(env);
+  let models;
+  let refreshAfter = 0;
+  let pending;
+  return () => {
+    if (pending) return pending;
+    if (models && Date.now() < refreshAfter) return Promise.resolve(models);
+    pending = discoverModels(env, { ...options, cached, aliases, saved }).then((next) => {
+      refreshAfter = Date.now() + refreshMs;
+      models = next;
+      return models;
+    }).finally(() => { pending = undefined; });
+    return pending;
+  };
 }

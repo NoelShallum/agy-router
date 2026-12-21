@@ -73,6 +73,32 @@ test("gateway discovers aliases and routes each model with its own credential", 
   assert.equal(second.calls[0].headers.authorization, "Bearer provider-two");
 });
 
+test("a gateway refresh serves new provider models without rebinding existing aliases", async (t) => {
+  const provider = await mockProvider(t, (response) => {
+    response.writeHead(200, { "content-type": "application/json" }).end('{"choices":[]}');
+  });
+  const route = {
+    id: "original", model: "provider-original", provider: "custom",
+    endpoint: provider.endpoint, maxOutput: 8192, tokenField: "max_tokens",
+  };
+  let snapshot = { models: [route] };
+  const gateway = await startGateway(snapshot.models, { refreshCatalog: async () => snapshot });
+  t.after(gateway.close);
+  const headers = { authorization: `Bearer ${gateway.key}` };
+  const list = async () => (await (await fetch(`${gateway.url}/v1/models`, { headers })).json()).data;
+  assert.deepEqual((await list()).map(({ id }) => id), ["original"]);
+  snapshot = { models: [
+    { ...route, model: "unexpected-replacement" },
+    { ...route, id: "new-model", model: "provider-new" },
+  ] };
+  assert.deepEqual((await list()).map(({ id }) => id), ["new-model"]);
+  assert.equal((await post(gateway, { model: "original", messages: [] })).status, 404);
+  const answer = await post(gateway, { model: "new-model", messages: [] });
+  assert.equal(answer.status, 200);
+  await answer.json();
+  assert.equal(provider.calls[0].body.model, "provider-new");
+});
+
 test("gateway streams responses before the provider finishes", { timeout: 10000 }, async (t) => {
   let finish;
   const provider = await mockProvider(t, (response) => {

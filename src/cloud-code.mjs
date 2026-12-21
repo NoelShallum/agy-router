@@ -12,9 +12,8 @@ const GOOGLE_ORIGINS = new Set([
 ]);
 const MODEL_PREFIX = "agy-router-";
 // Cloud Code pairs a selectable model key with an Antigravity model-profile enum.
-// Prefer the profile-backed slots before the other placeholders in CLI 1.6.
+// Prefer profiles with tool support when the live catalog uses their enum range.
 const PROFILE_SLOTS = [408, 409, 410, 411, 412, 413, 420, 421, 429, 430, 431, 124, 317, 26, 35, 148];
-const CATALOG_SLOTS = [...new Set([...PROFILE_SLOTS, ...Array.from({ length: 1651 }, (_, index) => index)])];
 const GENERATION = new Set(["generateContent", "streamGenerateContent", "countTokens"]);
 const HOP_HEADERS = [
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
@@ -35,18 +34,37 @@ export function cloudCodeModelId(id, effort) {
   return `${MODEL_PREFIX}${name}-${suffix}${effort ? `-${effort}` : ""}`;
 }
 
-function mergeCatalog(catalog, routes) {
+function placeholderSlot(value) {
+  if (Number.isSafeInteger(value) && value >= 1000) return value - 1000;
+  const match = typeof value === "string" && /^MODEL_PLACEHOLDER_M(\d+)$/.exec(value);
+  return match ? Number(match[1]) : undefined;
+}
+
+function mergeCatalog(catalog, registry) {
   if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
     throw new RequestError(502, "Google returned an unreadable model catalog.");
   }
-  const native = catalog.models ?? {};
-  const occupied = new Set(Object.values(native).map((entry) => entry?.model));
-  const slots = CATALOG_SLOTS.filter((slot) => !occupied.has(1000 + slot) && !occupied.has(`MODEL_PLACEHOLDER_M${slot}`));
+  const native = catalog.models;
+  if (!native || typeof native !== "object" || Array.isArray(native) ||
+      (catalog.agentModelSorts && !Array.isArray(catalog.agentModelSorts))) return [];
+  const occupied = new Set(Object.values(native).map((entry) => placeholderSlot(entry?.model)).filter(Number.isSafeInteger));
+  const ceiling = [...occupied].reduce((largest, slot) => Math.max(largest, slot), -1);
+  const assignments = new Map();
+  for (const [id, slot] of registry.slots) {
+    if (registry.routes.has(id) && slot <= ceiling && !occupied.has(slot)) {
+      assignments.set(id, slot);
+      occupied.add(slot);
+    }
+  }
+  const limit = Math.min(ceiling + 1, occupied.size + registry.routes.size);
+  const slots = [...new Set([...PROFILE_SLOTS, ...Array.from({ length: limit }, (_, index) => index)])]
+    .filter((slot) => slot <= ceiling && !occupied.has(slot));
   const entries = {};
-  for (const [id, route] of routes) {
+  for (const [id, route] of registry.routes) {
     if (Object.hasOwn(native, id)) continue;
-    const slot = slots.shift();
-    if (slot === undefined) break;
+    const slot = assignments.get(id) ?? slots.shift();
+    if (slot === undefined) continue;
+    assignments.set(id, slot);
     entries[id] = {
       model: `MODEL_PLACEHOLDER_M${slot}`,
       displayName: route.effort ? `${route.id} (${route.effort[0].toUpperCase()}${route.effort.slice(1)})` : route.id,
@@ -59,8 +77,9 @@ function mergeCatalog(catalog, routes) {
     };
   }
   const ids = Object.keys(entries);
-  if (ids.length < routes.size) {
-    console.error(`agy-router: Antigravity published ${ids.length} of ${routes.size} external models to its signed-in picker. Use --gateway-only for the full external catalog.`);
+  registry.slots = assignments;
+  if (ids.length < registry.routes.size) {
+    console.error(`agy-router: Antigravity published ${ids.length} of ${registry.routes.size} external models to its signed-in picker. Use --gateway-only to browse external models.`);
   }
   catalog.models = { ...native, ...entries };
 
@@ -113,7 +132,7 @@ function forwardedHeaders(source) {
   return headers;
 }
 
-async function forwardGoogle(request, response, target, body, method, registry, fetchGoogle, signal) {
+async function forwardGoogle(request, response, target, body, method, registry, fetchGoogle, refreshModels, signal) {
   const headers = forwardedHeaders(request.headers);
   headers.set("accept-encoding", "identity");
   const upstream = await fetchGoogle(target, {
@@ -128,7 +147,14 @@ async function forwardGoogle(request, response, target, body, method, registry, 
     const catalogBytes = await readBody(Readable.fromWeb(upstream.body), upstream.headers.get("content-length"));
     if (method === "fetchAvailableModels") {
       const catalog = parseJson(catalogBytes);
-      registry.listed = mergeCatalog(catalog, registry.routes);
+      if (refreshModels) {
+        const next = await refreshModels();
+        if (next !== registry.models) {
+          registry.models = next;
+          registry.routes = cloudCodeRoutes(next);
+        }
+      }
+      registry.listed = mergeCatalog(catalog, registry);
       json(response, upstream.status, catalog);
       return;
     }
@@ -136,7 +162,7 @@ async function forwardGoogle(request, response, target, body, method, registry, 
       const experiments = JSON.parse(catalogBytes);
       // The CLI can fetch experiments before its model catalog. It resolves
       // role IDs against the models available to the current session.
-      const externalIds = (registry.listed ?? [...registry.routes.keys()].slice(0, CATALOG_SLOTS.length))
+      const externalIds = (registry.listed ?? [])
         .filter((id) => registry.routes.get(id)?.supportsTools !== false);
       if (addOrchestratorModels(experiments, externalIds)) {
         json(response, upstream.status, experiments);
@@ -158,10 +184,13 @@ async function forwardGoogle(request, response, target, body, method, registry, 
   else response.end();
 }
 
-export function createCloudCodeHandler(models, { origin, complete, fetchGoogle = fetch }) {
+function cloudCodeRoutes(models) {
+  return new Map(models.map((model) => [cloudCodeModelId(model.id, model.effort), model]));
+}
+
+export function createCloudCodeHandler(models, { origin, complete, fetchGoogle = fetch, refreshModels }) {
   const upstream = googleOrigin(origin);
-  const routes = new Map(models.map((model) => [cloudCodeModelId(model.id, model.effort), model]));
-  const registry = { routes };
+  const registry = { models, routes: cloudCodeRoutes(models), slots: new Map() };
   return async (request, response, path) => {
     const pathname = path.split("?")[0];
     const rpc = /^\/v1internal:([a-zA-Z][a-zA-Z0-9]*)$/.exec(pathname)?.[1];
@@ -184,7 +213,7 @@ export function createCloudCodeHandler(models, { origin, complete, fetchGoogle =
         const envelope = parseJson(body, request.headers["content-encoding"]);
         const model = envelope?.model ?? envelope?.request?.model;
         const id = typeof model === "string" ? model.split("/").at(-1) : "";
-        const route = routes.get(id);
+        const route = registry.routes.get(id);
         if (route) {
           const input = envelope.request ?? envelope;
           if (rpc === "countTokens") {
@@ -208,7 +237,7 @@ export function createCloudCodeHandler(models, { origin, complete, fetchGoogle =
         }
         if (id.startsWith(MODEL_PREFIX)) throw new RequestError(404, "This external model is unavailable in the current session.");
       }
-      await forwardGoogle(request, response, upstream + path, body, rpc, registry, fetchGoogle, controller.signal);
+      await forwardGoogle(request, response, upstream + path, body, rpc, registry, fetchGoogle, refreshModels, controller.signal);
     } finally {
       response.off("close", disconnect);
     }

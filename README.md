@@ -32,26 +32,37 @@ $agyRouter = Join-Path $env:LOCALAPPDATA 'agy-router\bin\agy-router.cmd'
 Use `& $agyRouter` in place of `agy-router` for the examples below. You can also
 run `node bin/agy-router.mjs` directly from the checkout.
 
+## Update
+
+Run `agy-router update` to fast-forward the router's Git checkout and run
+Antigravity's official updater. The launcher uses the installed `agy` and
+checks its capabilities on each launch. CI downloads and tests the current
+stable Antigravity CLI daily. [Antigravity CLI reference](https://antigravity.google/docs/cli/reference/#command-line-subcommands)
+
 ## Sign in to use your Google models
 
-Use Antigravity CLI 1.6 or newer and sign in once with `agy login`. Over SSH,
-use `agy login --no-browser`. Model availability follows your Google account.
+Sign in once with `agy login`. Over SSH, use `agy login --no-browser`.
+Antigravity fetches the current catalog from Google using your account.
 [Antigravity sign-in](https://antigravity.google/docs/install/?tab=cli)
 
 Once you add a provider key, `agy-router models` shows Google and external
 models together. Start `agy-router` and use `/model` to switch within the
-conversation. Signed-in routing uses Antigravity's Cloud Code endpoint
-override and is experimental. For an external-only session, use
-`agy-router --gateway-only`. This mode also works with older CLI versions
-and while signed out.
+conversation. Signed-in routing uses Antigravity's experimental Cloud Code
+endpoint override and the CLI's embedded session support. Start
+`agy-router --gateway-only` to use the gateway catalog while signed out.
 
 ## Add models
 
-AGY Router loads the chat catalog from each connected provider's model-list
-endpoint at startup. Set a preset's API key to connect it. An existing custom
-route also connects its endpoint and discovers the other chat models there.
-Run `agy-router routes` to see the full catalog and any saved model aliases.
-Saved routes are available when a provider's catalog is temporarily unreachable.
+AGY Router fetches each connected provider's chat catalog at startup.
+When Antigravity requests the list again, the router refreshes provider
+catalogs at most once per minute. Temporary discovery failures use the
+last successful response in the session. Run `agy-router routes` for a
+fresh list of external models and saved aliases.
+
+Set a preset's API key to connect it. An existing custom route connects
+its endpoint and discovers the other chat models there. Set
+`GEMINI_API_KEY` to discover the Gemini API catalog as an external provider,
+including in gateway sessions. [Gemini OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai#list-models)
 
 ### OpenCode Go quick start
 
@@ -163,9 +174,9 @@ The Google-signed-in CLI uses the account's native Orchestrator roles.
 Use a gateway session to select external planners and executors interactively.
 [Antigravity model selection](https://antigravity.google/docs/models/#orchestrator)
 
-Antigravity's enterprise gateway picker supports up to 32 custom model IDs,
-including effort variants. When the catalog exceeds that limit, AGY Router
-reserves most slots for different models from the connected providers.
+Antigravity's enterprise gateway picker currently supports up to 32 custom
+model IDs, including effort variants. AGY Router sends the catalog in an
+order that puts different models from connected providers near the front.
 Use `--provider ID` to scope the picker or `--model ID` to keep that model
 and its effort choices available. `agy-router routes` still lists the full
 catalog. [Antigravity gateway model configuration](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#configure_models)

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { discoverModels } from "../src/discovery.mjs";
+import { discoverModels, modelDiscovery } from "../src/discovery.mjs";
 import { installModel, listModels, modelKey, modelsDirectory, removeModel } from "../src/models.mjs";
 
 function environment(t) {
@@ -13,17 +13,46 @@ function environment(t) {
   return { AGY_ROUTER_CONFIG_DIR: directory, OPENROUTER_API_KEY: "fixture-provider-key" };
 }
 
-test("an OpenCode Go key adds DeepSeek models without a configuration file", (t) => {
-  const env = { ...environment(t), OPENCODE_GO_API_KEY: "fixture-go-key" };
-  const models = listModels(env);
-  assert.deepEqual(new Set(models.map(({ id }) => id)), new Set([
-    "opencode-go/deepseek-v4.1-flash",
-    "opencode-go/deepseek-v4-pro",
-  ]));
-  assert.ok(models.every((model) => model.endpoint === "https://opencode.ai/inference/go/openai/v1/chat/completions"));
-  assert.ok(models.every((model) => modelKey(model, env) === "fixture-go-key"));
+test("Gemini key discovery uses the current chat catalog and normalizes resource names", async (t) => {
+  const env = { ...environment(t), OPENROUTER_API_KEY: "", GEMINI_API_KEY: "fixture-gemini-key" };
+  const models = await discoverModels(env, {
+    fetchModels: async (url, options) => {
+      assert.equal(url.href, "https://generativelanguage.googleapis.com/v1beta/openai/models");
+      assert.equal(options.headers.authorization, "Bearer fixture-gemini-key");
+      return Response.json({ data: [{ id: "models/gemini-new-chat" }, { id: "models/gemini-embedding-next" }] });
+    },
+    warn: assert.fail,
+  });
+  assert.deepEqual(models.map(({ id, model }) => [id, model]), [["gemini/gemini-new-chat", "gemini-new-chat"]]);
+  assert.equal(models[0].endpoint, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
   assert.equal(existsSync(modelsDirectory(env)), false);
-  assert.deepEqual(listModels({ ...env, OPENCODE_GO_API_KEY: "" }), []);
+});
+
+test("Gemini discovers later pages from its native model endpoint when needed", async (t) => {
+  const env = { ...environment(t), OPENROUTER_API_KEY: "", GEMINI_API_KEY: "fixture-gemini-key" };
+  const models = await discoverModels(env, {
+    fetchModels: async (url, { headers }) => {
+      if (url.pathname.endsWith("/openai/models")) return Response.json({}, { status: 404 });
+      assert.equal(url.pathname, "/v1beta/models");
+      assert.equal(headers["x-goog-api-key"], "fixture-gemini-key");
+      assert.equal(headers.authorization, undefined);
+      if (url.searchParams.get("pageToken") === "page-two") {
+        return Response.json({ models: [{
+          name: "models/gemini-next", inputTokenLimit: 2000000, outputTokenLimit: 4096,
+          supportedGenerationMethods: ["generateContent"],
+        }] });
+      }
+      return Response.json({
+        models: [{ name: "models/embedding-example", supportedGenerationMethods: ["embedContent"] }],
+        nextPageToken: "page-two",
+      });
+    },
+    warn: assert.fail,
+  });
+  assert.equal(models.length, 1);
+  assert.equal(models[0].id, "gemini/gemini-next");
+  assert.equal(models[0].contextWindow, 2000000);
+  assert.equal(models[0].maxOutput, 4096);
 });
 
 test("route files store model settings and key variable names", (t) => {
@@ -161,7 +190,7 @@ test("custom catalog pages use the configured origin and preserve saved aliases"
   assert.deepEqual(listModels(env), [entry]);
 });
 
-test("failed catalog discovery leaves local routes and fallback models usable", async (t) => {
+test("failed first discovery leaves saved routes usable without fixed fallback IDs", async (t) => {
   const env = { ...environment(t), OPENROUTER_API_KEY: "", OPENCODE_GO_API_KEY: "fixture-go-key" };
   installModel({ provider: "ollama", model: "local-example" }, { env });
   const warnings = [];
@@ -169,9 +198,32 @@ test("failed catalog discovery leaves local routes and fallback models usable", 
     fetchModels: async () => Response.json({}, { status: 503 }),
     warn: (message) => warnings.push(message),
   });
-  assert.deepEqual(new Set(models.map(({ id }) => id)), new Set([
-    "ollama/local-example", "opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4-pro",
-  ]));
+  assert.deepEqual(models.map(({ id }) => id), ["ollama/local-example"]);
   assert.equal(warnings.length, 2);
   assert.ok(warnings.every((message) => message.includes("HTTP 503")));
+});
+
+test("session discovery refreshes provider models and retains the last successful list on an outage", async (t) => {
+  const env = { ...environment(t), OPENROUTER_API_KEY: "", OPENCODE_GO_API_KEY: "fixture-go-key" };
+  const warnings = [];
+  let request = 0;
+  const refresh = modelDiscovery(env, {
+    refreshMs: 0,
+    fetchModels: async () => {
+      request++;
+      if (request === 1) return Response.json({ data: [{ id: "Example" }] });
+      if (request === 2) return Response.json({ data: [{ id: "example" }, { id: "Example" }] });
+      return Response.json({}, { status: request === 3 ? 503 : 401 });
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.deepEqual((await refresh()).map(({ id }) => id), ["opencode-go/example"]);
+  const [second, simultaneous] = await Promise.all([refresh(), refresh()]);
+  assert.equal(second, simultaneous);
+  assert.equal(request, 2);
+  assert.equal(second.find(({ id }) => id === "opencode-go/example").model, "Example");
+  assert.equal(second.length, 2);
+  assert.deepEqual(await refresh(), second);
+  assert.deepEqual(await refresh(), []);
+  assert.equal(warnings.length, 2);
 });

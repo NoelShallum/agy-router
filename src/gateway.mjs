@@ -154,12 +154,45 @@ async function relay(response, body, model, sessionId, trace, history) {
   }
 }
 
-export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, traceFile, pickerIds } = {}) {
-  const routes = new Map(models.filter((model) => !model.effort).map((model) => [model.id, model]));
+function modelRoutes(models) {
+  const entries = new Map(models.filter((model) => !model.effort).map((model) => [model.id, model]));
   for (const model of models) {
-    if (model.gatewayId) routes.set(model.gatewayId, model);
+    if (model.gatewayId) entries.set(model.gatewayId, model);
   }
-  const picker = pickerIds ? pickerIds.map((id) => routes.get(id)) : models;
+  return entries;
+}
+
+export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, traceFile, pickerIds, refreshCatalog } = {}) {
+  const identities = new Map();
+  let routes;
+  let picker;
+  let snapshot;
+  function publish(next) {
+    const ready = modelRoutes(next.models);
+    for (const [id, model] of ready) {
+      const identity = JSON.stringify([model.provider, model.endpoint, model.model, model.keyEnv, model.effort]);
+      if (identities.has(id) && identities.get(id) !== identity) ready.delete(id);
+      else identities.set(id, identity);
+    }
+    routes = ready;
+    picker = (next.pickerIds ?? next.models.map(({ id, gatewayId }) => gatewayId || id))
+      .map((id) => routes.get(id)).filter(Boolean);
+    snapshot = next;
+  }
+  publish({ models, pickerIds });
+  async function refresh() {
+    if (!refreshCatalog) return snapshot.models;
+    try {
+      const next = await refreshCatalog();
+      if (next.models !== snapshot.models) {
+        publish(next);
+        trace?.includeModels(next.models);
+      }
+    } catch (error) {
+      console.error(`agy-router: could not refresh the model catalog: ${error.message}`);
+    }
+    return snapshot.models;
+  }
   const key = randomBytes(32).toString("base64url");
   const sessionId = randomUUID();
   const authorization = Buffer.from(`Bearer ${key}`);
@@ -168,6 +201,7 @@ export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, trace
   const handleCloudCode = cloudCodeOrigin && createCloudCodeHandler(models, {
     origin: cloudCodeOrigin,
     fetchGoogle,
+    refreshModels: refresh,
     complete: (body, model, signal) => complete(body, model, sessionId, signal, trace, history),
   });
   const trace = traceFile ? openUpstreamTrace(traceFile, models) : undefined;
@@ -187,7 +221,8 @@ export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, trace
       if (!authorized(request.headers.authorization, authorization)) {
         throw new RequestError(401, "A gateway bearer token is required.");
       }
-      if (request.method === "GET" && request.url === "/v1/models") {
+      if (request.method === "GET" && request.url.split("?")[0] === "/v1/models") {
+        await refresh();
         json(response, 200, {
           object: "list",
           data: picker.map(({ id, gatewayId, provider }) => ({ id: gatewayId || id, object: "model", owned_by: provider })),

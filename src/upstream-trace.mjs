@@ -10,9 +10,14 @@ export function redactCredentials(text, keys) {
 }
 
 export function openUpstreamTrace(filename, models) {
-  const keys = [...new Set(models.map(({ key }) => key).filter(Boolean))].sort((a, b) => b.length - a.length);
+  let keys = [];
+  function includeModels(catalog) {
+    keys = [...new Set([...keys, ...catalog.map(({ key }) => key).filter(Boolean)])].sort((a, b) => b.length - a.length);
+  }
+  includeModels(models);
   let fd = openSync(filename, "wx", 0o600);
   return {
+    includeModels,
     write(event) {
       if (fd === undefined) return;
       const { body, ...metadata } = event;

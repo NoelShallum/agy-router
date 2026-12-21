@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,4 +58,22 @@ export function uninstallLauncher(env = process.env) {
   if (!canReplace(filename)) throw new Error("The AGY Router launcher is already absent.");
   unlinkSync(filename);
   return filename;
+}
+
+export function updateRouterCheckout() {
+  const cwd = fileURLToPath(new URL("../", import.meta.url));
+  const git = (args, stdio = ["ignore", "pipe", "pipe"]) => spawnSync("git", args, {
+    cwd, encoding: "utf8", stdio, windowsHide: true,
+  });
+  const root = git(["rev-parse", "--show-toplevel"]);
+  if (root.status !== 0 || realpathSync(root.stdout.trim()) !== realpathSync(cwd)) {
+    throw new Error("Router updates require a Git checkout. Run agy update to update the CLI from this installation.");
+  }
+  const status = git(["status", "--porcelain"]);
+  if (status.status !== 0 || status.stdout.trim()) {
+    throw new Error("Commit or stash changes in the AGY Router checkout before updating it.");
+  }
+  if (git(["pull", "--ff-only"], "inherit").status !== 0) {
+    throw new Error("Could not fast-forward the AGY Router checkout. Check its upstream branch.");
+  }
 }

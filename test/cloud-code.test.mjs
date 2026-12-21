@@ -96,7 +96,8 @@ test("one signed-in catalog routes native, external, and tool turns with separat
   assert.deepEqual(listed.models[nativeModel], catalog.models[nativeModel]);
   assert.deepEqual(listed.tieredModelIds, catalog.tieredModelIds);
   assert.deepEqual(listed.agentModelSorts[0].groups[0].modelIds, [nativeModel, id, proId]);
-  assert.equal(listed.models[id].model, "MODEL_PLACEHOLDER_M409");
+  assert.match(listed.models[id].model, /^MODEL_PLACEHOLDER_M\d+$/);
+  assert.notEqual(listed.models[id].model, listed.models[nativeModel].model);
   assert.equal(listed.models[id].displayName, externalModel);
   const roles = await (await call("listExperiments", {})).json();
   assert.deepEqual(roles.flags[0], experiments.flags[0]);
@@ -194,6 +195,38 @@ test("external role registration preserves missing and empty account roles", asy
   assert.deepEqual(await getExperiments(), experiments);
   experiments.flags = [{ name: "another-experiment", boolValue: true }];
   assert.deepEqual(await getExperiments(), experiments);
+});
+
+test("signed-in discovery refreshes Google's catalog and its external routes", async (t) => {
+  let current = { id: nativeModel, model: "MODEL_PLACEHOLDER_M667" };
+  const external = { id: externalModel, maxOutput: 8192 };
+  let snapshot = { models: [external] };
+  const gateway = await startGateway(snapshot.models, {
+    cloudCodeOrigin: upstreamGoogle,
+    fetchGoogle: async () => Response.json({
+      models: { [current.id]: { model: current.model, displayName: current.id } },
+      defaultAgentModelId: current.id,
+      tieredModelIds: { pro: current.id },
+    }),
+    refreshCatalog: async () => snapshot,
+  });
+  t.after(gateway.close);
+  const list = async () => (await fetch(gateway.cloudCodeUrl + "/v1internal:fetchAvailableModels", {
+    method: "POST",
+    headers: { authorization: "Bearer fixture-google-oauth" },
+    body: "{}",
+  })).json();
+  const first = await list();
+  const firstSlot = first.models[cloudCodeModelId(externalModel)].model;
+  assert.equal(first.defaultAgentModelId, nativeModel);
+  current = { id: "google-current-model", model: "MODEL_PLACEHOLDER_M2400" };
+  snapshot = { models: [{ ...external, id: "custom/new-external" }, external] };
+  const second = await list();
+  assert.equal(second.defaultAgentModelId, current.id);
+  assert.deepEqual(second.tieredModelIds, { pro: current.id });
+  assert.equal(second.models[current.id].model, current.model);
+  assert.equal(second.models[cloudCodeModelId(externalModel)].model, firstSlot);
+  assert.ok(second.models[cloudCodeModelId("custom/new-external")]);
 });
 
 test("larger native catalogs allocate unique model profiles and register tool-capable routes", async (t) => {

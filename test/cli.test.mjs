@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -63,6 +63,40 @@ test("the per-user launcher installs and lists routes from an isolated configura
   assert.equal(readFileSync(launcher, "utf8"), "another program\n");
 });
 
+test("update fast-forwards the router checkout and runs the installed CLI updater", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const { home, env } = fixture(t);
+  const upstream = path.join(home, "upstream");
+  const checkout = path.join(home, "checkout");
+  const git = (...args) => run("git", args, { cwd: home, env });
+  const commit = (message) => git("-C", upstream, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+    "commit", "-m", message);
+  await git("init", "--initial-branch=main", upstream);
+  const source = fileURLToPath(new URL("../", import.meta.url));
+  for (const name of ["bin", "src", "package.json"]) {
+    cpSync(path.join(source, name), path.join(upstream, name), { recursive: true });
+  }
+  await git("-C", upstream, "add", ".");
+  await commit("initial fixture");
+  await git("clone", upstream, checkout);
+  writeFileSync(path.join(upstream, "updated.txt"), "new router revision");
+  await git("-C", upstream, "add", "updated.txt");
+  await commit("update fixture");
+
+  const program = path.join(home, "fake-agy");
+  writeFileSync(program, "#!/usr/bin/env node\nconsole.log('agy ' + process.argv[2]);\n", { mode: 0o700 });
+  env.AGY_ROUTER_AGY_BIN = program;
+  const router = path.join(checkout, "bin", "agy-router.mjs");
+  const update = () => run(process.execPath, [router, "update"], { cwd: home, env, timeout: 10000 });
+  writeFileSync(path.join(checkout, "dirty.txt"), "local work");
+  await assert.rejects(update(), /Commit or stash changes/);
+  assert.throws(() => readFileSync(path.join(checkout, "updated.txt")), { code: "ENOENT" });
+  rmSync(path.join(checkout, "dirty.txt"));
+  assert.match((await update()).stdout, /agy update/);
+  assert.equal(readFileSync(path.join(checkout, "updated.txt"), "utf8"), "new router revision");
+});
+
 test("launcher supplies only the session credential and retains the model routes", async (t) => {
   const { cli, home, env } = fixture(t);
   env.FIXTURE_PROVIDER_KEY = "fixture-provider-secret";
@@ -111,10 +145,12 @@ test("a large gateway picker keeps distinct executor models available across pro
   models[0].canonicalModel = "model-0";
   assert.equal(await launchAntigravity([program], models, { env, gatewayOnly: true }), 0);
   const ids = JSON.parse(readFileSync(catalog)).data.map(({ id }) => id);
-  assert.equal(ids.length, 32);
-  assert.ok(ids.includes("openai/opencode-go/kimi"));
-  assert.ok(ids.includes("openai/ollama-cloud/model-10"));
-  assert.ok(ids.includes("openai/opencode-go/model-0-high"));
+  const picks = ids.slice(0, 32);
+  assert.ok(picks.includes("openai/opencode-go/kimi"));
+  assert.ok(picks.includes("openai/ollama-cloud/model-10"));
+  assert.ok(picks.includes("openai/opencode-go/model-0-high"));
+  assert.ok(ids.includes("openai/ollama-cloud/model-28"));
+  assert.equal(new Set(ids).size, ids.length);
 });
 
 test("a signed-in launcher selects the local Cloud Code router with the requested external model", {
@@ -125,8 +161,10 @@ test("a signed-in launcher selects the local Cloud Code router with the requeste
   writeFileSync(program, `#!/usr/bin/env node
     import assert from "node:assert/strict";
     const args = process.argv.slice(2);
-    if (args[0] === "--version") {
-      console.log("1.6.1");
+    if (args[0] === "--help") {
+      console.log("  --no-server  Start an embedded Antigravity session");
+    } else if (args[0] === "--version") {
+      assert.fail("Routing must use CLI capabilities instead of the release number");
     } else if (args[0] === "login") {
       assert.equal(process.env.CLOUD_CODE_URL, undefined);
       assert.equal(process.env.FIXTURE_PROVIDER_KEY, undefined);

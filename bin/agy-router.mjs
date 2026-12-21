@@ -2,9 +2,9 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
-import { antigravityVersion, launchAntigravity } from "../src/antigravity.mjs";
-import { discoverModels } from "../src/discovery.mjs";
-import { installLauncher, uninstallLauncher } from "../src/launcher.mjs";
+import { antigravityLifecycle, antigravityVersion, launchAntigravity } from "../src/antigravity.mjs";
+import { discoverModels, modelDiscovery } from "../src/discovery.mjs";
+import { installLauncher, uninstallLauncher, updateRouterCheckout } from "../src/launcher.mjs";
 import { installModel, listModels, modelKey, modelsDirectory, PROVIDERS, removeModel } from "../src/models.mjs";
 
 const HELP = `AGY Router adds external and local models to Antigravity CLI.
@@ -15,6 +15,7 @@ const HELP = `AGY Router adds external and local models to Antigravity CLI.
   agy-router remove ID                 Remove a model alias
   agy-router config                    Show the model configuration directory
   agy-router doctor                    Check the CLI and model configuration
+  agy-router update                    Update the router checkout and Antigravity CLI
   agy-router [agy arguments]           Start Antigravity with your routed models
   agy-router --gateway-only [args]     Start with external and local models only
   agy-router --provider ID [args]       Show one external provider in this session
@@ -120,6 +121,9 @@ async function main([command, ...args]) {
     console.log(`Removed ${removeModel(args[0])}`);
   } else if (command === "config") {
     console.log(modelsDirectory());
+  } else if (command === "update" && args.length === 0) {
+    updateRouterCheckout();
+    process.exitCode = await launchAntigravity(["update"], listModels());
   } else if (command === "routes") {
     showRoutes(await discoverModels());
   } else if (command === "doctor") {
@@ -138,8 +142,9 @@ async function main([command, ...args]) {
     else console.log(`Removed ${uninstallLauncher()}`);
   } else {
     const forwarded = launchOptions(command === undefined ? args : [command, ...args]);
-    const lifecycle = ["login", "logout"].includes(forwarded.args[0]);
-    const models = lifecycle ? listModels() : await discoverModels();
+    const refreshModels = antigravityLifecycle(forwarded.args) ? undefined : modelDiscovery();
+    const models = refreshModels ? await refreshModels() : listModels();
+    forwarded.options.refreshModels = refreshModels;
     process.exitCode = await launchAntigravity(forwarded.args, models, forwarded.options);
   }
 }

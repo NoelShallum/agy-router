@@ -40,12 +40,13 @@ function gatewaySettings(env, families, aliases, selection) {
     }
     tiers[variable] = resolved;
   }
-  let pickerIds;
-  if (available.length > GATEWAY_MODEL_LIMIT || available.some((model) => model.effort)) {
-    const required = new Set([...selection.roles, ...Object.values(tiers)]);
-    pickerIds = gatewayPicker(families, byId, [...selection.models, ...required], required);
-  }
-  return { pickerIds, tiers };
+  return { pickerIds: gatewayPickerIds(families, byId, selection, tiers), tiers };
+}
+
+function gatewayPickerIds(families, byId, selection, tiers) {
+  if (byId.size <= GATEWAY_MODEL_LIMIT && ![...byId.values()].some((model) => model.effort)) return undefined;
+  const required = new Set([...selection.roles, ...Object.values(tiers)]);
+  return gatewayPicker(families, byId, [...selection.models, ...required], required);
 }
 
 function gatewayEnvironment(env, models, gateway, tiers) {
@@ -66,27 +67,25 @@ function gatewayEnvironment(env, models, gateway, tiers) {
   };
 }
 
-export function antigravityVersion(models, env = process.env) {
-  const result = spawnSync(executable(env), ["--version"], {
+function inspectAntigravity(args, models, env, timeout = 5000) {
+  return spawnSync(executable(env), args, {
     env: { ...childEnvironment(env, models), AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-    timeout: 10000,
+    timeout,
     windowsHide: true,
   });
+}
+
+export function antigravityVersion(models, env = process.env) {
+  const result = inspectAntigravity(["--version"], models, env, 10000);
   return result.status === 0 ? (result.stdout || result.stderr).trim() : undefined;
 }
 
 function signedIn(models, env) {
-  const version = antigravityVersion(models, env);
-  const match = /^v?(\d+)\.(\d+)\./.exec(version || "");
-  if (!match || Number(match[1]) < 1 || (Number(match[1]) === 1 && Number(match[2]) < 6)) return false;
-  return spawnSync(executable(env), ["login", "--status"], {
-    env: { ...childEnvironment(env, models), AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
-    stdio: "ignore",
-    timeout: 5000,
-    windowsHide: true,
-  }).status === 0;
+  const help = inspectAntigravity(["--help"], models, env);
+  if (!/(?:^|\s)--no-server(?:\s|=|$)/m.test(`${help.stdout || ""}\n${help.stderr || ""}`)) return false;
+  return inspectAntigravity(["login", "--status"], models, env).status === 0;
 }
 
 function gatewayModels(models) {
@@ -189,8 +188,12 @@ function gatewayPicker(families, byId, requested, required) {
     if (!expanded.has(model.id)) selected.add(model.gatewayId);
   }
   const order = new Set([...pinned, ...ordered.map(({ id }) => id)]);
-  return [...order].flatMap((id) => families.get(id).map(({ gatewayId }) => gatewayId))
+  const prioritized = [...order].flatMap((id) => families.get(id).map(({ gatewayId }) => gatewayId))
     .filter((id) => selected.has(id)).slice(0, GATEWAY_MODEL_LIMIT);
+  // Antigravity enforces its own picker limit. Keep later model families in
+  // the catalog so clients with more room can use them without a router change.
+  const visible = new Set(prioritized.map((id) => byId.get(id).id));
+  return [...prioritized, ...ordered.filter((model) => !visible.has(model.id)).map((model) => model.gatewayId)];
 }
 
 function modelArguments(args, ids) {
@@ -238,11 +241,18 @@ function modelArguments(args, ids) {
   return { forwarded, selection };
 }
 
-export async function launchAntigravity(args, models, { env = process.env, gatewayOnly = false, traceFile, provider } = {}) {
-  const lifecycle = args[0] === "login" || args[0] === "logout";
-  const available = models.filter((model) => !provider || model.provider === provider)
+export function antigravityLifecycle(args) {
+  return ["login", "logout", "update"].includes(args[0]);
+}
+
+export async function launchAntigravity(args, models, {
+  env = process.env, gatewayOnly = false, traceFile, provider, refreshModels,
+} = {}) {
+  const lifecycle = antigravityLifecycle(args);
+  const readyModels = (catalog) => catalog.filter((model) => !provider || model.provider === provider)
     .map((model) => ({ ...model, key: modelKey(model, env) }))
     .filter((model) => !model.keyEnv || model.key);
+  const available = readyModels(models);
   const native = !lifecycle && !gatewayOnly && signedIn(models, env);
   if (provider && !available.length) throw new Error(`No ready models from ${provider}. Check agy-router routes.`);
   if (!lifecycle && !native && models.length === 0) {
@@ -268,7 +278,21 @@ export async function launchAntigravity(args, models, { env = process.env, gatew
     if (cloudCodeOrigin && !forwarded.includes("--no-server")) forwarded.unshift("--no-server");
   }
   const { pickerIds, tiers } = routed && !cloudCodeOrigin ? gatewaySettings(env, families, aliases, selection) : {};
-  const gateway = routed ? await startGateway(served, { cloudCodeOrigin, traceFile, pickerIds }) : undefined;
+  let source = models;
+  let current = { models: served, pickerIds };
+  const refreshCatalog = refreshModels && (async () => {
+    const next = await refreshModels();
+    if (next !== source) {
+      const { families } = modelFamilies(readyModels(next), Boolean(cloudCodeOrigin));
+      const models = [...families.values()].flat();
+      const pickerIds = cloudCodeOrigin ? undefined
+        : gatewayPickerIds(families, new Map(models.map((model) => [model.gatewayId, model])), selection, tiers);
+      current = { models, pickerIds };
+      source = next;
+    }
+    return current;
+  });
+  const gateway = routed ? await startGateway(served, { cloudCodeOrigin, traceFile, pickerIds, refreshCatalog }) : undefined;
   const handlers = new Map();
   try {
     const child = spawn(executable(env), forwarded, {

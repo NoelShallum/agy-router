@@ -21,7 +21,6 @@ export const PROVIDERS = Object.freeze({
   openrouter: { baseUrl: "https://openrouter.ai/api/v1", keyEnv: "OPENROUTER_API_KEY" },
 });
 
-const GO_STARTER_MODELS = ["deepseek-v4.1-flash", "deepseek-v4-pro"];
 const ID_PATTERN = /^[a-z0-9][a-z0-9._:/~-]{0,159}$/;
 const KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const DEFAULT_MAX_OUTPUT = 8192;
@@ -64,6 +63,10 @@ export function completionsEndpoint(baseUrl) {
   return endpoint.href;
 }
 
+export function providerModelName(provider, id) {
+  return provider === "gemini" ? id.replace(/^models\//, "") : id;
+}
+
 function normalizeModel(entry) {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
     throw new Error("Expected a model configuration object.");
@@ -73,7 +76,7 @@ function normalizeModel(entry) {
   if (!preset && provider !== "custom") {
     throw new Error("Unknown provider. Run agy-router providers for available presets.");
   }
-  if (typeof model !== "string" || !model.trim() || /[\x00-\x1f\x7f]/.test(model)) {
+  if (typeof model !== "string" || !providerModelName(provider, model).trim() || /[\x00-\x1f\x7f]/.test(model)) {
     throw new Error("Enter the model ID published by your provider.");
   }
   if (preset && entry.baseUrl !== undefined) {
@@ -99,7 +102,7 @@ function normalizeModel(entry) {
   }
   const id = normalizeModelId(entry.id ?? `${provider}/${model}`);
   return {
-    id, provider, model, keyEnv, maxOutput, tokenField,
+    id, provider, model: providerModelName(provider, model), keyEnv, maxOutput, tokenField,
     ...(entry.effortLevels && { effortLevels: reasoningEfforts(entry.effortLevels) }),
     endpoint: completionsEndpoint(preset?.baseUrl ?? entry.baseUrl),
     ...(provider === "custom" && { baseUrl: entry.baseUrl }),
@@ -111,7 +114,7 @@ function modelPath(directory, id) {
   return path.join(directory, `${key}.json`);
 }
 
-export function listModels(env = process.env, { includeStarterModels = true } = {}) {
+export function listModels(env = process.env) {
   const directory = modelsDirectory(env);
   let files = [];
   try {
@@ -120,12 +123,6 @@ export function listModels(env = process.env, { includeStarterModels = true } = 
     if (error.code !== "ENOENT") throw error;
   }
   const models = new Map();
-  if (includeStarterModels && env.OPENCODE_GO_API_KEY?.trim()) {
-    for (const model of GO_STARTER_MODELS) {
-      const entry = normalizeModel({ provider: "opencode-go", model });
-      models.set(entry.id, entry);
-    }
-  }
   for (const file of files) {
     if (!file.isFile() || !file.name.endsWith(".json")) continue;
     const filename = path.join(directory, file.name);
