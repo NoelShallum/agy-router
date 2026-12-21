@@ -3,6 +3,8 @@ import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unl
 import os from "node:os";
 import path from "node:path";
 
+import { EFFORT_LEVELS, reasoningEfforts } from "./effort.mjs";
+
 export const PROVIDERS = Object.freeze({
   anthropic: { baseUrl: "https://api.anthropic.com/v1", keyEnv: "ANTHROPIC_API_KEY" },
   deepseek: { baseUrl: "https://api.deepseek.com", keyEnv: "DEEPSEEK_API_KEY" },
@@ -89,9 +91,16 @@ function normalizeModel(entry) {
   if (tokenField !== "max_tokens" && tokenField !== "max_completion_tokens") {
     throw new Error("--token-field accepts max_tokens or max_completion_tokens.");
   }
+  if (entry.effortLevels !== undefined && (
+    !Array.isArray(entry.effortLevels) || !entry.effortLevels.length ||
+    entry.effortLevels.some((level) => !EFFORT_LEVELS.includes(level))
+  )) {
+    throw new Error(`--effort-levels accepts a comma-separated list of ${EFFORT_LEVELS.join(", ")}.`);
+  }
   const id = normalizeModelId(entry.id ?? `${provider}/${model}`);
   return {
     id, provider, model, keyEnv, maxOutput, tokenField,
+    ...(entry.effortLevels && { effortLevels: reasoningEfforts(entry.effortLevels) }),
     endpoint: completionsEndpoint(preset?.baseUrl ?? entry.baseUrl),
     ...(provider === "custom" && { baseUrl: entry.baseUrl }),
   };

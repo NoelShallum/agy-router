@@ -115,7 +115,23 @@ agy-router --model lab
 Run `agy-router providers` for the endpoint URLs and `agy-router help` for
 all options. An alias can be updated with `add --replace`. The default output
 budget is 8,192 tokens per request and can be set per model with `--max-output`.
-The DeepSeek preset sets thinking to disabled for tool compatibility. [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/)
+
+## Set reasoning effort
+
+Open `/model`, highlight an external model with an **Effort** control, and
+use **Left** or **Right** to change its level. Use `/effort` to change the
+level for the active model. The choices come from the provider's catalog.
+[Antigravity effort controls](https://antigravity.google/docs/cli/commands/effort/)
+
+```bash
+agy-router --gateway-only --model opencode-go/gpt-6-luna --effort high
+```
+
+For a custom endpoint whose catalog omits reasoning levels, specify the
+levels supported by that endpoint's Chat Completions API with
+`agy-router add custom MODEL --base-url URL --effort-levels low,high`.
+For DeepSeek, the router replays reasoning state from earlier tool turns
+within the current session. [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/)
 
 ## Manage your setup
 
@@ -138,32 +154,35 @@ account. [Antigravity gateway protocol](https://docs.cloud.google.com/gemini/ent
 ## Choose planner, executor, and subagent models
 
 Start an OpenCode Go gateway session with `agy-router --gateway-only --provider opencode-go`
-and open `/model`. Highlight **Orchestrator**, use the arrow
-keys to choose a planner, then press **Tab** to choose an executor. Antigravity
+and open `/model`. Highlight **Orchestrator** and use **Tab** to move between
+the planner, executor, and their effort controls. Use **Left** or **Right**
+to change the focused selection. Antigravity
 shows the gateway's provider-qualified model IDs in the picker. AGY Router
 accepts the shorter aliases from `agy-router routes` with `--model`.
 Signed-in sessions add tool-capable external models to the Orchestrator roles
 available to the account. [Antigravity model selection](https://antigravity.google/docs/models/#orchestrator)
 
-Antigravity's enterprise gateway picker supports up to 32 custom models.
-Use `--provider ID` for a provider-specific picker or use `--model ID` to
-launch directly with any ready route. [Antigravity gateway model configuration](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#configure_models)
+Antigravity's enterprise gateway picker supports up to 32 custom model IDs,
+including effort variants. AGY Router draws from each connected provider.
+Use `--provider ID` to scope the picker or `--model ID` to keep that model
+and its effort choices available. `agy-router routes` still lists the full
+catalog. [Antigravity gateway model configuration](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#configure_models)
 
 To preselect both roles, pass route IDs in inline `--settings`. These
 choices stay available in the picker even when multiple providers are connected.
 
 ```bash
 agy-router --gateway-only --model Orchestrator \
-  --settings '{"orchestrator":{"planner":"opencode-go/gpt-6-luna","executor":"opencode-go/kimi-k3"}}'
+  --settings '{"orchestrator":{"planner":"opencode-go/gpt-6-luna-low","executor":"opencode-go/deepseek-v4.1-flash-high"}}'
 ```
 
 In an external-only session, select a model for a subagent tier with
 Antigravity's gateway settings. This example uses GPT-6 Luna as the main
-agent and GLM-5.3 Flash for `pro` subagents.
+agent and DeepSeek V4.1 Flash at Low effort for `pro` subagents.
 [Antigravity gateway model tiers](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway)
 
 ```bash
-AGY_LLM_GATEWAY_TIER_PRO=opencode-go/glm-5.3-flash \
+AGY_LLM_GATEWAY_TIER_PRO=opencode-go/deepseek-v4.1-flash-low \
   agy-router --gateway-only --provider opencode-go --model opencode-go/gpt-6-luna
 ```
 
@@ -177,8 +196,8 @@ agy-router --trace-file ./agy-upstream.jsonl --model opencode-go/deepseek-v4.1-f
 
 The trace records the external Chat Completions JSON sent by the router and
 the matching HTTP status and error body. It creates a new file and redacts
-configured provider keys. Keep it private because request bodies include
-conversation text and tool results.
+configured provider keys. Keep it private because request bodies can include
+conversation text, tool results, and provider reasoning state.
 
 ## Development
 

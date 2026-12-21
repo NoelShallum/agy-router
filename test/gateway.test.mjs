@@ -142,6 +142,39 @@ test("OpenCode Go gets the router identity and a stable session ID", async (t) =
   assert.deepEqual(second.body.thinking, { type: "disabled" });
 });
 
+test("DeepSeek effort variants select thinking and replay previous assistant reasoning", async (t) => {
+  const provider = await mockProvider(t, (response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{
+      message: { role: "assistant", content: "first answer", reasoning_content: "fixture reasoning" },
+    }] }));
+  });
+  const model = {
+    id: "flash", model: "deepseek-v4.1-flash", provider: "opencode-go",
+    endpoint: provider.endpoint, maxOutput: 8192, tokenField: "max_tokens", effortLevels: ["low", "max"],
+  };
+  const gateway = await startGateway([model, { ...model, gatewayId: "openai/flash-low", effort: "low" }]);
+  t.after(gateway.close);
+
+  const first = { role: "user", content: "first question" };
+  const answer = { role: "assistant", content: "first answer" };
+  const next = { role: "user", content: "follow up" };
+  const complete = async (modelId, messages) => {
+    const response = await post(gateway, { model: modelId, messages });
+    assert.equal(response.status, 200);
+    await response.json();
+  };
+  await complete("openai/flash-low", [first]);
+  await complete("openai/flash-low", [first, answer, next]);
+  await complete("flash", [first, answer, next]);
+
+  assert.equal(provider.calls[1].body.reasoning_effort, "low");
+  assert.deepEqual(provider.calls[1].body.thinking, { type: "enabled" });
+  assert.equal(provider.calls[1].body.messages[1].reasoning_content, "fixture reasoning");
+  assert.deepEqual(provider.calls[2].body.thinking, { type: "disabled" });
+  assert.equal(provider.calls[2].body.messages[1].reasoning_content, undefined);
+});
+
 test("a private trace records the exact external JSON and the redacted provider validation failure", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "agy-router-trace-"));
   let gateway;

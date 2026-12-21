@@ -6,7 +6,9 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import { createCloudCodeHandler } from "./cloud-code.mjs";
+import { isDeepSeek } from "./effort.mjs";
 import { json, parseJson, readBody, RequestError } from "./http.mjs";
+import { observeReasoning, reasoningHistory } from "./reasoning-replay.mjs";
 import { openUpstreamTrace, redactCredentials } from "./upstream-trace.mjs";
 
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
@@ -41,12 +43,13 @@ function providerPayload(body, model) {
     delete payload.tool_choice;
     delete payload.parallel_tool_calls;
   }
-  if (model.provider === "deepseek" ||
-      (model.provider === "opencode-go" && model.model.startsWith("deepseek-"))) {
-    // DeepSeek thinking mode requires replaying provider-specific reasoning
-    // across tool turns. Ordinary Chat Completions messages are sufficient in
-    // its non-thinking mode.
-    payload.thinking = { type: "disabled" };
+  const effort = model.effort ?? payload.reasoning_effort;
+  if (effort && model.effortLevels?.includes(effort)) payload.reasoning_effort = effort;
+  if (isDeepSeek(model)) {
+    const thinking = model.effortLevels?.includes(effort) && effort !== "none";
+    payload.thinking = { type: thinking ? "enabled" : "disabled" };
+    if (!thinking) delete payload.reasoning_effort;
+  } else if (model.effortLevels && !model.effortLevels.includes(effort)) {
     delete payload.reasoning_effort;
   }
   return payload;
@@ -90,11 +93,15 @@ function validationDetail(upstream, errorBody, key) {
   }
 }
 
-async function complete(body, model, sessionId, signal, trace) {
-  const serialized = JSON.stringify(providerPayload(body, model));
+async function complete(body, model, sessionId, signal, trace, history) {
+  const payload = providerPayload(body, model);
+  const deepSeek = isDeepSeek(model);
+  const replay = deepSeek ? payload.thinking.type === "enabled" : model.reasoningContent;
+  const remember = replay && history(payload, model, deepSeek);
+  const serialized = JSON.stringify(payload);
   const id = trace && randomUUID();
   const route = model.id;
-  trace?.write({ event: "request", id, route, endpoint: model.endpoint, body: serialized });
+  trace?.write({ event: "request", id, route, ...(model.effort && { effort: model.effort }), endpoint: model.endpoint, body: serialized });
   let upstream;
   try {
     upstream = await fetch(model.endpoint, {
@@ -127,15 +134,15 @@ async function complete(body, model, sessionId, signal, trace) {
     throw error;
   }
   trace?.write({ event: "response", id, route, status: upstream.status });
-  return upstream;
+  return remember ? observeReasoning(upstream, remember) : upstream;
 }
 
-async function relay(response, body, model, sessionId, trace) {
+async function relay(response, body, model, sessionId, trace, history) {
   const controller = new AbortController();
   const disconnect = () => controller.abort();
   response.once("close", disconnect);
   try {
-    const upstream = await complete(body, model, sessionId, controller.signal, trace);
+    const upstream = await complete(body, model, sessionId, controller.signal, trace, history);
     response.writeHead(upstream.status, {
       "content-type": upstream.headers.get("content-type") || "application/json",
       "cache-control": "no-store",
@@ -147,19 +154,21 @@ async function relay(response, body, model, sessionId, trace) {
   }
 }
 
-export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, traceFile } = {}) {
-  const routes = new Map(models.map((model) => [model.id, model]));
+export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, traceFile, pickerIds } = {}) {
+  const routes = new Map(models.filter((model) => !model.effort).map((model) => [model.id, model]));
   for (const model of models) {
     if (model.gatewayId) routes.set(model.gatewayId, model);
   }
+  const picker = pickerIds ? pickerIds.map((id) => routes.get(id)) : models;
   const key = randomBytes(32).toString("base64url");
   const sessionId = randomUUID();
   const authorization = Buffer.from(`Bearer ${key}`);
   const prefix = `/session/${key}`;
+  const history = reasoningHistory();
   const handleCloudCode = cloudCodeOrigin && createCloudCodeHandler(models, {
     origin: cloudCodeOrigin,
     fetchGoogle,
-    complete: (body, model, signal) => complete(body, model, sessionId, signal, trace),
+    complete: (body, model, signal) => complete(body, model, sessionId, signal, trace, history),
   });
   const trace = traceFile ? openUpstreamTrace(traceFile, models) : undefined;
   const server = createServer(async (request, response) => {
@@ -181,7 +190,7 @@ export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, trace
       if (request.method === "GET" && request.url === "/v1/models") {
         json(response, 200, {
           object: "list",
-          data: models.map(({ id, gatewayId, provider }) => ({ id: gatewayId || id, object: "model", owned_by: provider })),
+          data: picker.map(({ id, gatewayId, provider }) => ({ id: gatewayId || id, object: "model", owned_by: provider })),
         });
         return;
       }
@@ -191,7 +200,7 @@ export async function startGateway(models, { cloudCodeOrigin, fetchGoogle, trace
       const body = await readTurn(request);
       const model = routes.get(body.model);
       if (!model) throw new RequestError(404, "Choose a configured model from agy-router models.");
-      await relay(response, body, model, sessionId, trace);
+      await relay(response, body, model, sessionId, trace, history);
     } catch (error) {
       if (response.destroyed) return;
       if (response.headersSent) {

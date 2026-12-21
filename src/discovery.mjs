@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 
+import { deepSeekEfforts, reasoningEfforts } from "./effort.mjs";
 import { readBody } from "./http.mjs";
 import { completionsEndpoint, listModels, modelKey, PROVIDERS } from "./models.mjs";
 
@@ -88,10 +89,15 @@ function isChatModel(entry, provider) {
   return provider !== "openai" || !/^(?:text-embedding-|dall-e-|gpt-image-|whisper-|tts-|omni-moderation-)/i.test(entry.id);
 }
 
-function routeMetadata(entry) {
+function routeMetadata(entry, provider) {
   const contextWindow = entry.limit?.context ?? entry.context_length ?? entry.context_window;
   const outputLimit = entry.limit?.output ?? entry.top_provider?.max_completion_tokens ?? entry.max_output_tokens;
   const capabilities = entry.capabilities;
+  const reasoning = capabilities?.reasoning;
+  const levels = Array.isArray(reasoning?.effort) ? [...reasoning.effort] : deepSeekEfforts(provider, entry.id) ?? [];
+  if (levels.length && reasoning?.toggle === true) levels.push("none");
+  const effortLevels = reasoning?.supported === false ? [] : reasoningEfforts(levels);
+  const reasoningContent = entry.api?.["chat-completions"]?.compatibility?.reasoning_field === "reasoning_content";
   const input = entry.modalities?.input ?? entry.architecture?.input_modalities;
   const tools = capabilities?.tools?.supported ?? (
     Array.isArray(entry.supported_parameters) ? entry.supported_parameters.includes("tools") : undefined
@@ -105,6 +111,9 @@ function routeMetadata(entry) {
     ...(Array.isArray(input) && { supportsImages: input.some((mime) => typeof mime === "string" && /^image(?:\/|$)/.test(mime)) }),
     ...(capabilities?.temperature === false && { supportsTemperature: false }),
     ...(capabilities?.top_p === false && { supportsTopP: false }),
+    ...((effortLevels.length || reasoning?.supported === false) && { effortLevels }),
+    ...(reasoningContent && { reasoningContent }),
+    ...(entry.go?.featured === true && { featured: true }),
   };
 }
 
@@ -120,7 +129,10 @@ function discoveredAlias(connection, model, routes) {
 
 export async function discoverModels(env = process.env, { fetchModels = fetch, warn = console.error } = {}) {
   const saved = listModels(env, { includeStarterModels: false });
-  const routes = new Map(saved.map((model) => [model.id, model]));
+  const routes = new Map(saved.map((model) => {
+    const effortLevels = model.effortLevels ?? deepSeekEfforts(model.provider, model.model);
+    return [model.id, { ...model, ...(effortLevels && { effortLevels }) }];
+  }));
   const configured = new Map();
   function register(model) {
     const key = JSON.stringify([connectionId(model), model.model]);
@@ -147,11 +159,15 @@ export async function discoverModels(env = process.env, { fetchModels = fetch, w
     }
     for (const entry of catalog.value) {
       if (!isChatModel(entry, connection.provider)) continue;
-      const properties = routeMetadata(entry);
+      const properties = routeMetadata(entry, connection.provider);
       const existing = configured.get(JSON.stringify([identity, entry.id]));
       if (existing) {
         for (const model of existing) {
-          routes.set(model.id, { ...model, ...properties, maxOutput: Math.min(model.maxOutput, properties.outputLimit ?? Infinity) });
+          routes.set(model.id, {
+            ...model, ...properties,
+            ...(model.effortLevels && { effortLevels: model.effortLevels }),
+            maxOutput: Math.min(model.maxOutput, properties.outputLimit ?? Infinity),
+          });
         }
         continue;
       }

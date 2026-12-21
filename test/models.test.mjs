@@ -85,7 +85,11 @@ test("connected providers discover the full chat catalog and retain model capabi
       api: { responses: {} },
       limit: { context: 1050000, output: 128000 },
       modalities: { input: ["text", "image/png"], output: ["text"] },
-      capabilities: { tools: { supported: true }, temperature: false },
+      capabilities: {
+        tools: { supported: true },
+        reasoning: { supported: true, effort: ["max", "high", "low", "unrecognized"] },
+        temperature: false,
+      },
     },
     ...Array.from({ length: 31 }, (_, index) => ({ id: `go-chat-${index}`, type: "chat" })),
     { id: "embed-example", type: "embedding" },
@@ -115,6 +119,7 @@ test("connected providers discover the full chat catalog and retain model capabi
   assert.equal(gpt.supportsTools, true);
   assert.equal(gpt.supportsImages, true);
   assert.equal(gpt.supportsTemperature, false);
+  assert.deepEqual(gpt.effortLevels, ["low", "high", "max"]);
   assert.equal(existsSync(modelsDirectory(env)), false);
 });
 
@@ -127,6 +132,7 @@ test("custom catalog pages use the configured origin and preserve saved aliases"
     baseUrl: "https://example.test/tenant/v1",
     keyEnv: "CUSTOM_API_KEY",
     maxOutput: 1200,
+    effortLevels: ["max", "low"],
   }, { env });
   const called = [];
   const found = await discoverModels(env, {
@@ -136,12 +142,16 @@ test("custom catalog pages use the configured origin and preserve saved aliases"
       if (url.searchParams.get("after") === "vendor:first") {
         return Response.json({ data: [{ id: "vendor:second", capabilities: { tools: { supported: false } } }] });
       }
-      return Response.json({ data: [{ id: "vendor:first", context_window: 16000 }], has_more: true });
+      return Response.json({
+        data: [{ id: "vendor:first", context_window: 16000, capabilities: { reasoning: { effort: ["high"] } } }],
+        has_more: true,
+      });
     },
     warn: assert.fail,
   });
   assert.deepEqual(called, ["https://example.test/tenant/v1/models", "https://example.test/tenant/v1/models?after=vendor%3Afirst"]);
   assert.deepEqual(found.find(({ id }) => id === entry.id), { ...entry, contextWindow: 16000 });
+  assert.deepEqual(entry.effortLevels, ["low", "max"]);
   const second = found.find(({ model }) => model === "vendor:second");
   assert.match(second.id, /^custom\/[a-f0-9]{12}\/vendor:second$/);
   assert.equal(second.supportsTools, false);

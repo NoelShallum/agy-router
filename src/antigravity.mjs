@@ -5,11 +5,13 @@ import { readFileSync } from "node:fs";
 import { constants } from "node:os";
 
 import { cloudCodeModelId, googleOrigin } from "./cloud-code.mjs";
+import { isDeepSeek } from "./effort.mjs";
 import { startGateway } from "./gateway.mjs";
 import { modelKey, PROVIDERS } from "./models.mjs";
 
 const GATEWAY_TIERS = ["AGY_LLM_GATEWAY_TIER_FLASH", "AGY_LLM_GATEWAY_TIER_FLASH_LITE", "AGY_LLM_GATEWAY_TIER_PRO"];
 const GATEWAY_MODEL_LIMIT = 32;
+const GATEWAY_BASE_CHOICES = 12;
 const AGY_MODEL_PROVIDER = /^(?:openai|anthropic|google)\//;
 
 function executable(env) {
@@ -24,29 +26,33 @@ function childEnvironment(env, models) {
   }));
 }
 
-function gatewayEnvironment(env, models, available, gateway, selected) {
+function gatewaySettings(env, families, aliases, selection) {
+  const available = [...families.values()].flat();
+  const byId = new Map(available.map((model) => [model.gatewayId, model]));
+  const tiers = {};
+  for (const variable of GATEWAY_TIERS) {
+    const id = env[variable]?.trim();
+    if (!id) continue;
+    const resolved = aliases.get(id) ?? id;
+    const model = byId.get(resolved);
+    if (!model || model.supportsTools === false) {
+      throw new Error(`${variable} must name a ready model with tool support from agy-router routes.`);
+    }
+    tiers[variable] = resolved;
+  }
+  let pickerIds;
+  if (available.length > GATEWAY_MODEL_LIMIT || available.some((model) => model.effort)) {
+    const required = new Set([...selection.roles, ...Object.values(tiers)]);
+    pickerIds = gatewayPicker(families, byId, [...selection.models, ...required], required);
+  }
+  return { pickerIds, tiers };
+}
+
+function gatewayEnvironment(env, models, gateway, tiers) {
   const childEnv = childEnvironment(env, models);
   const noProxy = [childEnv.NO_PROXY || childEnv.no_proxy, "127.0.0.1", "localhost"]
     .filter(Boolean)
     .join(",");
-  const tiers = {};
-  let picker;
-  if (!gateway.cloudCodeUrl) {
-    for (const variable of GATEWAY_TIERS) {
-      const id = env[variable]?.trim();
-      if (!id) continue;
-      const model = available.find((entry) => entry.id === id || entry.gatewayId === id);
-      if (!model || model.supportsTools === false) {
-        throw new Error(`${variable} must name a ready model with tool support from agy-router routes.`);
-      }
-      tiers[variable] = model.gatewayId || id;
-    }
-    if (available.length > GATEWAY_MODEL_LIMIT) {
-      const ids = available.map(({ gatewayId, id }) => gatewayId || id);
-      const ordered = new Set([...selected, ...Object.values(tiers), ...ids].filter((id) => ids.includes(id)));
-      picker = [...ordered].slice(0, GATEWAY_MODEL_LIMIT).join(",");
-    }
-  }
   return {
     ...childEnv,
     NO_PROXY: noProxy,
@@ -55,7 +61,6 @@ function gatewayEnvironment(env, models, available, gateway, selected) {
       AGY_LLM_GATEWAY_URL: gateway.url,
       AGY_LLM_GATEWAY_API_KEY: gateway.key,
       AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
-      ...(picker && { AGY_LLM_GATEWAY_MODELS: picker }),
       ...tiers,
     }),
   };
@@ -87,25 +92,96 @@ function signedIn(models, env) {
 function gatewayModels(models) {
   const taken = new Set(models.map(({ id }) => id));
   return models.map((model) => {
-    if (AGY_MODEL_PROVIDER.test(model.id) || model.supportsTools === false) return model;
     // The gateway catalog uses provider-qualified aliases for Orchestrator.
     // The router keeps its original route IDs for CLI arguments and traces.
     const family = model.modelProvider || (model.provider === "gemini" ? "google" : "openai");
-    let gatewayId = `${family}/${model.id}`;
-    if (taken.has(gatewayId)) {
+    const needsProvider = !AGY_MODEL_PROVIDER.test(model.id) && model.supportsTools !== false;
+    let gatewayId = needsProvider ? `${family}/${model.id}` : model.id;
+    const variants = (id) => (model.effortLevels || []).map((level) => `${id}-${level}`);
+    const occupied = (id) => (id !== model.id && taken.has(id)) || variants(id).some((variant) => taken.has(variant));
+    if (occupied(gatewayId)) {
       const suffix = createHash("sha256").update(model.id).digest("hex").slice(0, 12);
       do {
         gatewayId += `~${suffix}`;
-      } while (taken.has(gatewayId));
+      } while (occupied(gatewayId));
     }
     taken.add(gatewayId);
+    for (const variant of variants(gatewayId)) taken.add(variant);
     return { ...model, gatewayId };
   });
 }
 
+function modelFamilies(models, native) {
+  const bases = native ? models : gatewayModels(models);
+  const families = new Map(bases.map((model) => [
+    model.id,
+    [model, ...(model.effortLevels || []).map((effort) => ({
+      ...model, effort,
+      ...(!native && { gatewayId: `${model.gatewayId}-${effort}` }),
+    }))],
+  ]));
+  const clientId = (model) => native ? cloudCodeModelId(model.id, model.effort) : model.gatewayId;
+  const aliases = new Map(bases.map((model) => [model.id, clientId(model)]));
+  for (const family of families.values()) {
+    for (const variant of family.slice(1)) {
+      const alias = `${variant.id}-${variant.effort}`;
+      if (!aliases.has(alias)) aliases.set(alias, clientId(variant));
+    }
+  }
+  return { families, aliases };
+}
+
+function gatewayPicker(families, byId, requested, required) {
+  const byProvider = new Map();
+  const bases = [...families.values()].map(([base]) => base);
+  // Rotate through providers so a large catalog cannot crowd out every
+  // model from another provider. Keep featured and DeepSeek routes near
+  // the front for agent workloads.
+  for (const model of bases.sort((a, b) =>
+    Number(Boolean(b.featured || isDeepSeek(b))) - Number(Boolean(a.featured || isDeepSeek(a))))) {
+    if (!byProvider.has(model.provider)) byProvider.set(model.provider, []);
+    byProvider.get(model.provider).push(model);
+  }
+  const queues = [...byProvider.values()];
+  const ordered = [];
+  for (let index = 0; ordered.length < bases.length; index++) {
+    for (const queue of queues) if (queue[index]) ordered.push(queue[index]);
+  }
+
+  const selected = new Set(requested.filter((id) => byId.has(id)));
+  const pinned = new Set([...selected].map((id) => byId.get(id).id));
+  const expanded = new Set();
+  function addFamily(id) {
+    const [base, ...variants] = families.get(id).map(({ gatewayId }) => gatewayId);
+    if (!variants.length) return;
+    const missing = variants.filter((model) => !selected.has(model));
+    const replace = selected.has(base) && !required.has(base);
+    if (selected.size + missing.length - Number(replace) <= GATEWAY_MODEL_LIMIT) {
+      if (replace) selected.delete(base);
+      for (const model of missing) selected.add(model);
+      expanded.add(id);
+    }
+  }
+  for (const id of pinned) addFamily(id);
+  // Leave some slots for effort levels without letting variants consume
+  // the entire picker. Sessions launched with --model pin that family.
+  const defaults = byId.size <= GATEWAY_MODEL_LIMIT ? ordered : ordered.slice(0, GATEWAY_BASE_CHOICES);
+  for (const model of defaults) if (!expanded.has(model.id)) selected.add(model.gatewayId);
+  for (const model of defaults.sort((a, b) => Number(Boolean(b.featured)) - Number(Boolean(a.featured)))) {
+    addFamily(model.id);
+  }
+  for (const model of ordered) {
+    if (selected.size >= GATEWAY_MODEL_LIMIT) break;
+    if (!expanded.has(model.id)) selected.add(model.gatewayId);
+  }
+  const order = new Set([...pinned, ...ordered.map(({ id }) => id)]);
+  return [...order].flatMap((id) => families.get(id).map(({ gatewayId }) => gatewayId))
+    .filter((id) => selected.has(id)).slice(0, GATEWAY_MODEL_LIMIT);
+}
+
 function modelArguments(args, ids) {
   const forwarded = [...args];
-  const selected = [];
+  const selection = { models: [], roles: [] };
   for (let index = 0; index < forwarded.length; index++) {
     const argument = forwarded[index];
     if (argument === "--") break;
@@ -117,7 +193,7 @@ function modelArguments(args, ids) {
     if (value === undefined) continue;
     if (flag === "--model") {
       const id = ids.get(value) ?? value;
-      selected.push(id);
+      selection.models.push(id);
       forwarded[index] = inlineFlag ? `${flag}=${id}` : id;
     } else {
       const inlineSettings = value.trimStart().startsWith("{");
@@ -133,7 +209,7 @@ function modelArguments(args, ids) {
         const id = settings?.orchestrator?.[role];
         if (typeof id !== "string" || !id) continue;
         const resolved = inlineSettings ? ids.get(id) ?? id : id;
-        selected.push(resolved);
+        selection.roles.push(resolved);
         if (resolved !== id) {
           settings.orchestrator[role] = resolved;
           changed = true;
@@ -145,7 +221,7 @@ function modelArguments(args, ids) {
       }
     }
   }
-  return { forwarded, selected };
+  return { forwarded, selection };
 }
 
 export async function launchAntigravity(args, models, { env = process.env, gatewayOnly = false, traceFile, provider } = {}) {
@@ -165,23 +241,24 @@ export async function launchAntigravity(args, models, { env = process.env, gatew
 
   const routed = !lifecycle && available.length > 0;
   const cloudCodeOrigin = routed && native ? googleOrigin(env.CLOUD_CODE_URL) : undefined;
-  const served = routed && !cloudCodeOrigin ? gatewayModels(available) : available;
+  const { families, aliases } = modelFamilies(available, Boolean(cloudCodeOrigin));
+  const served = [...families.values()].flat();
   let forwarded = args;
-  let selected = [];
+  let selection = { models: [], roles: [] };
   if (routed && args[0] !== "models") {
-    const ids = new Map(served.map(({ id, gatewayId }) => [id, cloudCodeOrigin ? cloudCodeModelId(id) : gatewayId || id]));
     if (cloudCodeOrigin && args.includes("--server")) {
       throw new Error("Signed-in routing uses an embedded Antigravity session. Remove --server.");
     }
-    ({ forwarded, selected } = modelArguments(args, ids));
+    ({ forwarded, selection } = modelArguments(args, aliases));
     if (cloudCodeOrigin && !forwarded.includes("--no-server")) forwarded.unshift("--no-server");
   }
-  const gateway = routed ? await startGateway(served, { cloudCodeOrigin, traceFile }) : undefined;
+  const { pickerIds, tiers } = routed && !cloudCodeOrigin ? gatewaySettings(env, families, aliases, selection) : {};
+  const gateway = routed ? await startGateway(served, { cloudCodeOrigin, traceFile, pickerIds }) : undefined;
   const handlers = new Map();
   try {
     const child = spawn(executable(env), forwarded, {
       stdio: "inherit",
-      env: gateway ? gatewayEnvironment(env, models, served, gateway, selected) : childEnvironment(env, models),
+      env: gateway ? gatewayEnvironment(env, models, gateway, tiers) : childEnvironment(env, models),
     });
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       const forward = () => child.kill(signal);

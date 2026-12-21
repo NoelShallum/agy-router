@@ -29,10 +29,10 @@ export function googleOrigin(value) {
   return endpoint;
 }
 
-export function cloudCodeModelId(id) {
+export function cloudCodeModelId(id, effort) {
   const name = id.replace(/[^a-z0-9-]+/g, "-").slice(0, 64);
   const suffix = createHash("sha256").update(id).digest("hex").slice(0, 12);
-  return `${MODEL_PREFIX}${name}-${suffix}`;
+  return `${MODEL_PREFIX}${name}-${suffix}${effort ? `-${effort}` : ""}`;
 }
 
 function mergeCatalog(catalog, routes) {
@@ -49,7 +49,7 @@ function mergeCatalog(catalog, routes) {
     if (slot === undefined) break;
     entries[id] = {
       model: `MODEL_PLACEHOLDER_M${slot}`,
-      displayName: route.id,
+      displayName: route.effort ? `${route.id} (${route.effort[0].toUpperCase()}${route.effort.slice(1)})` : route.id,
       maxTokens: route.contextWindow ?? Math.max(131072, route.maxOutput + 65536),
       maxOutputTokens: route.maxOutput,
       ...(route.supportsImages === true && { supportsImages: true }),
@@ -160,7 +160,7 @@ async function forwardGoogle(request, response, target, body, method, registry, 
 
 export function createCloudCodeHandler(models, { origin, complete, fetchGoogle = fetch }) {
   const upstream = googleOrigin(origin);
-  const routes = new Map(models.map((model) => [cloudCodeModelId(model.id), model]));
+  const routes = new Map(models.map((model) => [cloudCodeModelId(model.id, model.effort), model]));
   const registry = { routes };
   return async (request, response, path) => {
     const pathname = path.split("?")[0];

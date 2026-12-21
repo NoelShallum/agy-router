@@ -28,6 +28,7 @@ Add options:
   --key-env NAME                       Read the API key from this variable
   --max-output N                       Cap output tokens (default 8192)
   --token-field NAME                   Select max_tokens or max_completion_tokens
+  --effort-levels LIST                 Publish the provider's supported reasoning levels
   --replace                            Update an existing alias
 
 Examples:
@@ -46,6 +47,7 @@ function addModel(args) {
       "key-env": { type: "string" },
       "max-output": { type: "string" },
       "token-field": { type: "string" },
+      "effort-levels": { type: "string" },
       replace: { type: "boolean" },
     },
   });
@@ -59,6 +61,7 @@ function addModel(args) {
     keyEnv: values["key-env"],
     maxOutput: values["max-output"] === undefined ? undefined : Number(values["max-output"]),
     tokenField: values["token-field"],
+    effortLevels: values["effort-levels"]?.split(",").map((level) => level.trim()),
   }, { replace: values.replace });
   console.log(`Added ${route.id}`);
   if (route.keyEnv && !modelKey(route)) console.log(`Set ${route.keyEnv} before launching this model.`);

@@ -203,6 +203,7 @@ test("larger native catalogs allocate unique model profiles and register tool-ca
     maxOutput: 8192,
     supportsTools: index !== 4,
   }));
+  models.push({ ...models[0], effort: "high" });
   const googleEntry = { model: "MODEL_PLACEHOLDER_M408", displayName: "Gemini Neon" };
   const gateway = await startGateway(models, {
     cloudCodeOrigin: upstreamGoogle,
@@ -221,10 +222,11 @@ test("larger native catalogs allocate unique model profiles and register tool-ca
     body: "{}",
   })).json();
   const catalog = await request("fetchAvailableModels");
-  const ids = models.map(({ id }) => cloudCodeModelId(id));
+  const ids = models.map(({ id, effort }) => cloudCodeModelId(id, effort));
   assert.deepEqual(Object.keys(catalog.models), [nativeModel, ...ids]);
-  assert.equal(new Set(Object.values(catalog.models).map(({ model }) => model)).size, 62);
+  assert.equal(new Set(Object.values(catalog.models).map(({ model }) => model)).size, 63);
   assert.equal(catalog.models[ids[0]].maxTokens, 128000);
+  assert.equal(catalog.models[ids.at(-1)].displayName, "custom/provider/chat-0 (High)");
   assert.deepEqual(catalog.models[nativeModel], googleEntry);
   const experiments = await request("listExperiments");
   const eligible = ids.filter((_, index) => index !== 4);

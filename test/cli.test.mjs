@@ -118,7 +118,7 @@ test("a signed-in launcher selects the local Cloud Code router with the requeste
   assert.equal((await cli("login", "--status")).stdout, "");
 });
 
-test("official Antigravity discovers a route and completes a tool turn", {
+test("official Antigravity selects external effort and completes a tool turn with reasoning replay", {
   skip: !process.env.AGY_ROUTER_TEST_BIN,
   timeout: 55000,
 }, async (t) => {
@@ -130,7 +130,13 @@ test("official Antigravity discovers a route and completes a tool turn", {
   const mock = createServer(async (request, response) => {
     if (request.method === "GET" && request.url === "/v1/models") {
       response.writeHead(200, { "content-type": "application/json" });
-      response.end('{"data":[{"id":"fixture-upstream"}]}');
+      response.end(JSON.stringify({
+        data: [{
+          id: "fixture-upstream",
+          capabilities: { reasoning: { supported: true, effort: ["low", "high"] } },
+          api: { "chat-completions": { compatibility: { reasoning_field: "reasoning_content" } } },
+        }],
+      }));
       return;
     }
     let input = "";
@@ -140,6 +146,7 @@ test("official Antigravity discovers a route and completes a tool turn", {
     const result = body.messages.find((message) => message.role === "tool");
     const delta = result ? { content: "AGY_STANDALONE_OK" } : {
       role: "assistant",
+      reasoning_content: "fixture reasoning to replay",
       tool_calls: [{
         index: 0,
         id: "call_local_fixture",
@@ -167,14 +174,21 @@ test("official Antigravity discovers a route and completes a tool turn", {
   }));
   await cli("add", "custom", "fixture-upstream", "--as", "local/fixture", "--base-url", `http://127.0.0.1:${mock.address().port}/v1`);
   assert.match((await cli("models")).stdout, /local\/fixture/);
-  const turn = await cli("--mode", "plan", "--model", "local/fixture", "--print-timeout", "12s", "-p", "Read the local note.");
+  const chosen = ["--model", "local/fixture", "--effort", "high"];
+  const effort = await cli(...chosen, "-p", "/effort", "--output-format", "json");
+  assert.deepEqual(JSON.parse(effort.stdout).command.data, {
+    adjustable: true, current: "high", available: ["low", "high"],
+  });
+  const turn = await cli("--mode", "plan", ...chosen, "--print-timeout", "12s", "-p", "Read the local note.");
   assert.match(turn.stdout, /AGY_STANDALONE_OK/);
   assert.equal(log[0].model, "fixture-upstream");
+  assert.ok(log.every(({ reasoning_effort }) => reasoning_effort === "high"));
   assert.equal(log[0].max_tokens, 8192);
   assert.ok(log[0].tools.some((tool) => tool.function?.name === "read_file"));
   const outcome = log.at(-1).messages.find((message) => message.role === "tool");
   const invocation = log.at(-1).messages.find((message) => message.tool_calls?.length);
   assert.equal(outcome.tool_call_id, invocation.tool_calls[0].id);
+  assert.equal(invocation.reasoning_content, "fixture reasoning to replay");
   assert.match(JSON.stringify(outcome.content), new RegExp(marker));
 });
 
