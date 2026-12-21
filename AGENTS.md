@@ -14,9 +14,10 @@ These instructions apply when a user asks an agent to install this repository.
 ## Choose the target
 
 - `codex` (the Codex CLI and desktop app), `dsh` (DeepSeek Harness), `gemini`
-  (Gemini CLI), `cursor` (Cursor Agent plus Cursor App), and `claude` (Claude
-  Code through the router-owned launcher), and `openclaw` (OpenClaw through a
-  router-owned Responses provider) are supported
+  (Gemini CLI), `cursor` (Cursor Agent plus Cursor App), `claude` (Claude
+  Code through the router-owned launcher), `openclaw` (OpenClaw through a
+  router-owned Responses provider), and `agy` (Antigravity CLI through the
+  router-owned launcher) are supported
   targets. OpenCode is not a `MODEL_ROUTER_TARGET`: it is both a provider and
   one of the five *published-into* clients described under "Five clients,
   one publisher, one key each" below, which `control client-setup` writes a
@@ -350,6 +351,31 @@ OpenClaw configuration, and leave the next agent run to read the new route.
    catalog and uses OpenClaw's embedded runtime when no native plugin claims
    it. Do not register a harness plugin or describe this integration as a
    native V2 harness. No restart is needed; tell the user to run `openclaw`.
+
+## Antigravity CLI outcome
+
+Install `agy-router` from the shared checkout with `./install.sh --target agy
+--guided` or `./install.ps1 -Target agy -Guided`. For an existing installation,
+use `./bin/model-router agy enable` from its checkout. Require an installed
+Antigravity CLI 1.2.15 or newer.
+
+The launcher sets the documented GenAI gateway environment for its child
+process and reads the current caller key at launch. It uses a scoped bearer
+that authenticates only the `/agy` adapter. Model discovery is live, and the
+adapter hands requests to the existing Gemini surface and canonical Responses
+path. Discovery publishes an output budget that leaves room for the prompt in
+the context window. Antigravity's built-in tools use Gemini Schema enum types
+under `parameters`, which the adapter converts to JSON Schema. Installation
+writes the managed launcher with the router's paths and loopback port.
+
+Use `./bin/model-router agy doctor` and `agy-router models` to check the launcher
+and live model discovery. Verify wire changes against the official CLI with a
+local mock upstream as shown below. Disabling `agy` removes the owned launcher
+and keeps the background service running when another install needs it.
+
+```sh
+AGY_ROUTER_TEST_BIN="$(command -v agy)" node --test test/agy-integration.test.mjs
+```
 
 ## What the Gemini integration writes, and what it must never touch
 
@@ -2715,8 +2741,8 @@ five-process stack behind that port takes up to 300 seconds to warm, so lazy
 start does not exist at request latency. The port has to already be open.
 
 - `effectivePresenceMode()` in `src/presence-state.mjs` is what the tray and
-  `doctor` act on. It reports `always` whenever `dsh-models.json` exists or
-  `codex` resolves on PATH, whatever the stored mode says. Read it, never
+  `doctor` act on. It reports `always` when `dsh-models.json` exists, the
+  router owns an `agy-router` launcher, or `codex` resolves on PATH. Read it, never
   `readPresenceMode()`, anywhere a service gets stopped.
 - Detection errs toward finding a client. A false positive costs a dormant
   toggle; a false negative costs somebody their next request.
@@ -2727,7 +2753,7 @@ start does not exist at request latency. The port has to already be open.
   re-deriving anything from target flags, which is where the two would drift.
   The field is optional in the Swift decoder, so a tray keeps working against a
   router that predates it.
-- `test/presence-state.test.mjs` covers both signals, the override, the round
+- `test/presence-state.test.mjs` covers the client signals, the override, the round
   trip, and the fact that always-on is left alone. A change to the gate needs a
   test there.
 

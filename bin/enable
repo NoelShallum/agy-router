@@ -18,8 +18,8 @@ repo_dir=$(CDPATH= cd -P -- "$(dirname -- "$self")/.." && pwd -P)
 cd "$repo_dir"
 target=${MODEL_ROUTER_TARGET:-codex}
 case "$target" in
-  codex|dsh|gemini|cursor|claude|openclaw) ;;
-  *) echo "MODEL_ROUTER_TARGET must be codex, dsh, gemini, cursor, claude, or openclaw." >&2; exit 2 ;;
+  codex|dsh|gemini|cursor|claude|openclaw|agy) ;;
+  *) echo "MODEL_ROUTER_TARGET must be codex, dsh, gemini, cursor, claude, openclaw, or agy." >&2; exit 2 ;;
 esac
 CODEX_ROUTER_NODE_BIN=${CODEX_ROUTER_NODE_BIN:-$(command -v node)}
 export CODEX_ROUTER_NODE_BIN
@@ -80,6 +80,10 @@ elif [ "$target" = openclaw ]; then
   config_manager=src/openclaw-config-manager.mjs
   config_enable_command=install
   config_disable_command=uninstall
+elif [ "$target" = agy ]; then
+  config_manager=src/agy-integration.mjs
+  config_enable_command=install
+  config_disable_command=uninstall
 else
   config_manager=src/config-manager.mjs
   config_enable_command=enable
@@ -87,14 +91,22 @@ else
 fi
 node src/provider-selection.mjs ensure-configured >/dev/null
 node src/secret.mjs ensure
+installed_targets=$(node src/target-integration.mjs installed-targets)
+service_was_installed=false
+if node src/service.mjs status | grep -q '"installed": true'; then
+  service_was_installed=true
+fi
 config_enabled=false
 service_installed=false
 rollback() {
-  if [ "$service_installed" = true ]; then
+  if [ "$service_installed" = true ] && [ "$service_was_installed" = false ]; then
     node src/service.mjs uninstall >/dev/null 2>&1 || true
   fi
   if [ "$config_enabled" = true ]; then
-    node "$config_manager" "$config_disable_command" >/dev/null 2>&1 || true
+    case ",$installed_targets," in
+      *",$target,"*) ;;
+      *) node "$config_manager" "$config_disable_command" >/dev/null 2>&1 || true ;;
+    esac
   elif [ "$adopt_native_catalog" = true ]; then
     node src/native-catalog-source.mjs clear-pending >/dev/null 2>&1 || true
   fi
@@ -158,6 +170,8 @@ elif [ "$target" = claude ]; then
   echo "External model routes published to Claude Code. Run claude-router and choose a codex_router/anthropic/... model."
 elif [ "$target" = openclaw ]; then
   echo "OpenClaw is installed and its codex-router provider now exposes every routed model. Run openclaw to start."
+elif [ "$target" = agy ]; then
+  echo "Run agy-router models to see the shared router's models, or agy-router to start a session."
 else
   echo "External model routes enabled. Fully quit and reopen Codex."
 fi

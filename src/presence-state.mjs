@@ -7,6 +7,7 @@ import path from "node:path";
 import { writePrivateJson } from "./file-security.mjs";
 import { DSH_CATALOG_PATH, STATE_DIR } from "./paths.mjs";
 import { commandOnPath } from "./spawnable-command.mjs";
+import { agyIntegrationInstalled } from "./agy-integration.mjs";
 
 export const PRESENCE_ALWAYS = "always";
 export const PRESENCE_FOLLOW_CODEX = "follow-codex";
@@ -38,8 +39,6 @@ export function readPresenceMode() {
 // not exist at request latency. A client the tray cannot see therefore pins the
 // router on.
 //
-// Two of them qualify, for the same reason by two different signals.
-
 // The harness, by its published route. `dsh` is a CLI, and the route existing
 // means it is configured to reach this router.
 export function harnessPublished() {
@@ -67,7 +66,9 @@ export function terminalCodexInstalled() {
 export function effectivePresenceMode() {
   const mode = readPresenceMode();
   if (mode !== PRESENCE_FOLLOW_CODEX) return mode;
-  if (harnessPublished() || terminalCodexInstalled()) return PRESENCE_ALWAYS;
+  if (harnessPublished() || agyIntegrationInstalled() || terminalCodexInstalled()) {
+    return PRESENCE_ALWAYS;
+  }
   return mode;
 }
 

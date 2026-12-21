@@ -258,7 +258,7 @@ export function protectPrivateFile(target) {
 
 // All private JSON state uses the same temp-file, owner-only, atomic replace.
 // Keeping it here prevents one state writer from drifting away from the rest.
-export function writePrivateFile(target, contents, { directoryMode } = {}) {
+export function writePrivateFile(target, contents, { directoryMode, executable = false } = {}) {
   const directory = path.dirname(target);
   const createdDirectory = mkdirSync(directory, { recursive: true, mode: 0o700 });
   // A caller may inject a credential path for an isolated test, but it never
@@ -279,9 +279,10 @@ export function writePrivateFile(target, contents, { directoryMode } = {}) {
       protectPrivateFilesWin32([temporary]);
       renameSync(temporary, target);
     } else {
-      protectPrivateFile(temporary);
+      const mode = executable ? 0o700 : 0o600;
+      chmodSync(temporary, mode);
       renameSync(temporary, target);
-      protectPrivateFile(target);
+      chmodSync(target, mode);
     }
   } catch (error) {
     try {

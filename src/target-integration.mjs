@@ -17,6 +17,7 @@ import {
   TARGET,
 } from "./paths.mjs";
 import { routedHarnesses } from "./routed-harness-catalog.mjs";
+import { agyIntegrationInstalled } from "./agy-integration.mjs";
 
 // The begin markers config-manager.mjs writes around every block it owns,
 // including the legacy kimi-era pairs it still recognizes. config-manager.mjs
@@ -104,6 +105,7 @@ const PICKER_NAMES = Object.freeze({
   cursor: "Cursor",
   claude: "Claude Code",
   openclaw: "OpenClaw",
+  agy: "Antigravity CLI",
   codex: "Codex",
 });
 
@@ -138,6 +140,9 @@ export function targetRestartHint() {
   if (TARGET === "openclaw") {
     return "OpenClaw reloads its configuration for the next agent run.";
   }
+  if (TARGET === "agy") {
+    return "The next agy-router session discovers the current models.";
+  }
   return `Fully quit and reopen ${targetPickerName()} to refresh the model picker.`;
 }
 
@@ -170,6 +175,7 @@ export function installedTargets() {
   if (existsSync(CURSOR_CATALOG_PATH)) installed.push("cursor");
   if (existsSync(CLAUDE_CATALOG_PATH)) installed.push("claude");
   if (existsSync(OPENCLAW_CATALOG_PATH)) installed.push("openclaw");
+  if (agyIntegrationInstalled()) installed.push("agy");
   // The document-configured harnesses (opencode, pi, omp, Command Code,
   // Hermes) are published clients like any other, so a live publication keeps
   // the shared plane alive for them too. They are not `MODEL_ROUTER_TARGET`

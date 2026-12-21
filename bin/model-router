@@ -27,6 +27,7 @@ Targets:
   cursor  Cursor Agent CLI and Cursor desktop app
   claude  Claude Code through the local Anthropic-compatible gateway
   openclaw OpenClaw through a router-owned Responses provider
+  agy      Antigravity CLI through a local Gemini API gateway
 
 Every target shares one router: one service, one set of provider credentials,
 one provider selection. The target chooses which client's configuration a
@@ -60,6 +61,8 @@ Examples:
   ./bin/model-router claude status
   ./bin/model-router openclaw enable
   ./bin/model-router openclaw status
+  ./bin/model-router agy enable
+  ./bin/model-router agy doctor
 EOF
 }
 
@@ -77,11 +80,6 @@ if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
   exit 0
 fi
 
-if [ "$#" -eq 2 ] && { [ "$1" = "codex" ] || [ "$1" = "dsh" ] || [ "$1" = "gemini" ] || [ "$1" = "cursor" ] || [ "$1" = "claude" ] || [ "$1" = "openclaw" ]; } && [ "$2" = "--version" ]; then
-  version
-  exit 0
-fi
-
 if [ "$#" -lt 2 ]; then
   usage >&2
   exit 2
@@ -92,9 +90,14 @@ command=$2
 shift 2
 
 case "$target" in
-  codex|dsh|gemini|cursor|claude|openclaw) ;;
+  codex|dsh|gemini|cursor|claude|openclaw|agy) ;;
   *) echo "Unknown target: $target" >&2; usage >&2; exit 2 ;;
 esac
+
+if [ "$command" = "--version" ] && [ "$#" -eq 0 ]; then
+  version
+  exit 0
+fi
 
 case "$command" in
   setup|install|doctor|status|provider-key|caller-key|key-pool|providers|search-sidecar|enable|disable|chatgpt-session|skills|multi-agent|picker-order|agents|media|panel|local-mlx|uninstall|smoke-test|start|stop|update|rollback|subagent-preset|shim|live-sync) ;;

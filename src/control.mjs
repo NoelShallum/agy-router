@@ -33,6 +33,7 @@ import { presenceSnapshot } from "./presence-state.mjs";
 import { harnessSnapshotWithWeb } from "./dsh-install.mjs";
 import { USER_MODELS_PATH } from "./user-models.mjs";
 import { refreshTargetPickerIfInstalled } from "./target-integration.mjs";
+import { agyIntegrationInstalled } from "./agy-integration.mjs";
 import { activateAntigravityProbe } from "./antigravity-probe-activation.mjs";
 import {
   chatGptSessionStatus,
@@ -84,6 +85,7 @@ const TARGETS = [
   ...(existsSync(CURSOR_PUBLISHED) ? ["cursor"] : []),
   ...(existsSync(CLAUDE_PUBLISHED) ? ["claude"] : []),
   ...(existsSync(OPENCLAW_PUBLISHED) ? ["openclaw"] : []),
+  ...(agyIntegrationInstalled() ? ["agy"] : []),
 ];
 const args = process.argv.slice(2);
 const boundedAntigravityOperation =
@@ -152,6 +154,7 @@ function targetIsActive(target) {
   if (target === "cursor") return existsSync(CURSOR_PUBLISHED);
   if (target === "claude") return existsSync(CLAUDE_PUBLISHED);
   if (target === "openclaw") return existsSync(OPENCLAW_PUBLISHED);
+  if (target === "agy") return agyIntegrationInstalled();
   const result = spawnSync(process.execPath, [path.join(REPO_ROOT, "src", "service.mjs"), "status"], {
     env: { ...process.env, MODEL_ROUTER_TARGET: target },
     encoding: "utf8",
@@ -3149,8 +3152,8 @@ async function handleHarness(action) {
 // installs the official CLI when missing before it publishes the provider.
 async function handleClientSetup(target, publicUrl, hostname) {
   const { ROUTED_HARNESS_IDS } = await import("./routed-harness-catalog.mjs");
-  if (![...["codex", "dsh", "cursor", "claude", "openclaw"], ...ROUTED_HARNESS_IDS].includes(target)) {
-    throw new Error("Usage: control client-setup codex|dsh|cursor|claude|openclaw|opencode|pi|omp|commandcode|hermes [--hostname PUBLIC_HOSTNAME|--public-url HTTPS_ORIGIN]");
+  if (![...["codex", "dsh", "cursor", "claude", "openclaw", "agy"], ...ROUTED_HARNESS_IDS].includes(target)) {
+    throw new Error("Usage: control client-setup codex|dsh|cursor|claude|openclaw|agy|opencode|pi|omp|commandcode|hermes [--hostname PUBLIC_HOSTNAME|--public-url HTTPS_ORIGIN]");
   }
   // opencode, pi, omp, Command Code, and Hermes are published *into* rather
   // than installed *as*: there is no `MODEL_ROUTER_TARGET` for them and no
@@ -3226,10 +3229,11 @@ async function handleClientDisconnect(target) {
     cursor: ["src/cursor-config-manager.mjs", "uninstall"],
     claude: ["src/claude-code-config-manager.mjs", "uninstall"],
     openclaw: ["src/openclaw-config-manager.mjs", "uninstall"],
+    agy: ["src/agy-integration.mjs", "uninstall"],
   }[target];
   if (!uninstallArgv) {
     throw new Error(
-      "Usage: control client-disconnect codex|dsh|gemini|cursor|claude|openclaw|opencode|pi|omp|commandcode|hermes",
+      "Usage: control client-disconnect codex|dsh|gemini|cursor|claude|openclaw|agy|opencode|pi|omp|commandcode|hermes",
     );
   }
 
@@ -3626,12 +3630,12 @@ if (args.includes("--probe")) {
   const publicUrl = optionValue("--public-url");
   const hostname = optionValue("--hostname");
   if ((publicUrl && hostname) || ((publicUrl || hostname) && args.length !== 4) || (!publicUrl && !hostname && args.length !== 2)) {
-    throw new Error("Usage: control client-setup codex|dsh|cursor|claude|openclaw|opencode|pi|omp|commandcode|hermes [--hostname PUBLIC_HOSTNAME|--public-url HTTPS_ORIGIN]");
+    throw new Error("Usage: control client-setup codex|dsh|cursor|claude|openclaw|agy|opencode|pi|omp|commandcode|hermes [--hostname PUBLIC_HOSTNAME|--public-url HTTPS_ORIGIN]");
   }
   await handleClientSetup(args[1], publicUrl, hostname);
 } else if (args[0] === "client-disconnect") {
   if (args.length !== 2) {
-    throw new Error("Usage: control client-disconnect codex|dsh|gemini|cursor|claude|openclaw|opencode|pi|omp|commandcode|hermes");
+    throw new Error("Usage: control client-disconnect codex|dsh|gemini|cursor|claude|openclaw|agy|opencode|pi|omp|commandcode|hermes");
   }
   await handleClientDisconnect(args[1]);
 } else if (args[0] === "client-update") {

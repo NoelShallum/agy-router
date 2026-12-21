@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { trayBundleDir } from "./tray-install.mjs";
 
-const supportedTargets = new Set(["codex", "dsh", "gemini", "cursor", "claude", "openclaw"]);
+const supportedTargets = new Set(["codex", "dsh", "gemini", "cursor", "claude", "openclaw", "agy"]);
 
 export const TARGET = process.env.MODEL_ROUTER_TARGET || "codex";
 if (!supportedTargets.has(TARGET)) {
@@ -32,6 +32,7 @@ const TARGET_DISPLAY_NAMES = Object.freeze({
   cursor: "Cursor Router",
   claude: "Claude Code Router",
   openclaw: "OpenClaw Router",
+  agy: "Antigravity CLI Router",
   codex: "Codex Router",
 });
 export const TARGET_DISPLAY_NAME = TARGET_DISPLAY_NAMES[TARGET] || TARGET_DISPLAY_NAMES.codex;
@@ -151,6 +152,12 @@ export const CLAUDE_LAUNCHER_PATH = process.env.MODEL_ROUTER_CLAUDE_LAUNCHER || 
   process.platform === "win32"
     ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "codex-router", "bin", "claude-router.cmd")
     : path.join(os.homedir(), ".local", "bin", "claude-router")
+);
+
+export const AGY_LAUNCHER_PATH = process.env.MODEL_ROUTER_AGY_LAUNCHER || (
+  process.platform === "win32"
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "codex-router", "bin", "agy-router.cmd")
+    : path.join(os.homedir(), ".local", "bin", "agy-router")
 );
 
 function managedStateDir() {

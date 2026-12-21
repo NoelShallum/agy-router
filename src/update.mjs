@@ -35,6 +35,9 @@ function requireManagedCheckout() {
   const configured = process.env.CODEX_ROUTER_REPOSITORY_URL;
   const allowed = new Set([
     configured,
+    "https://github.com/NoelShallum/agy-router",
+    "https://github.com/NoelShallum/agy-router.git",
+    "git@github.com:NoelShallum/agy-router.git",
     "https://github.com/noelshallum/codex-router",
     "https://github.com/noelshallum/codex-router.git",
     "git@github.com:noelshallum/codex-router.git",

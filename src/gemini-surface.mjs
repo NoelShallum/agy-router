@@ -203,6 +203,7 @@ async function relayTurn({ response, model, body, stream, responsesUrl, fetchImp
       method: "POST",
       headers: loopbackHeaders(),
       body: JSON.stringify(payload),
+      redirect: "error",
       signal: client.signal,
     });
   } catch (error) {

@@ -3,6 +3,12 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { redactCallerUrl, validCallerSecret } from "./caller-auth.mjs";
+import {
+  MINIMUM_AGY_VERSION,
+  agyCliStatus,
+  agyIntegrationInstalled,
+  checkAgyGateway,
+} from "./agy-integration.mjs";
 import { codexAuthStatus, codexVersion, findCodexBinary, runCodex } from "./codex-binary.mjs";
 import { codexRuntimeFreshness } from "./codex-runtime-freshness.mjs";
 import { commandOnPath, spawnableCommand } from "./spawnable-command.mjs";
@@ -37,6 +43,7 @@ import { readHiddenModels } from "./model-picker-state.mjs";
 import { serviceFollowsHostApps } from "./presence-state.mjs";
 import { waitForRouterHealth } from "./router-health.mjs";
 import {
+  AGY_LAUNCHER_PATH,
   CALLER_SECRET_PATH,
   CLAUDE_CATALOG_PATH,
   CLAUDE_LAUNCHER_PATH,
@@ -414,6 +421,8 @@ const privacyTarget = codexTarget
         ? CLAUDE_CATALOG_PATH
         : TARGET === "openclaw"
           ? OPENCLAW_CATALOG_PATH
+          : TARGET === "agy"
+            ? AGY_LAUNCHER_PATH
       : DSH_SETTINGS_PATH;
 const cursorAgentOnly = TARGET === "cursor" &&
   !existsSync(CURSOR_CATALOG_PATH) && existsSync(CURSOR_LAUNCHER_PATH);
@@ -427,7 +436,10 @@ const codexConfigCarriesCallerCapability =
   codexTarget && redactCallerUrl(codexConfigText) !== codexConfigText;
 const privacyRequired = !codexTarget || codexConfigCarriesCallerCapability;
 const configProtected = cursorAgentOnly || (
-  configMode !== undefined && (!privacyRequired || privateFileIsProtected(privacyTarget))
+  configMode !== undefined && (!privacyRequired ||
+    (TARGET === "agy" && process.platform !== "win32"
+      ? configMode === 0o700
+      : privateFileIsProtected(privacyTarget)))
 );
 add(
   configProtected ? "ok" : "fail",
@@ -441,6 +453,8 @@ add(
           ? "Claude router-state privacy"
           : TARGET === "openclaw"
             ? "OpenClaw router-state privacy"
+            : TARGET === "agy"
+              ? "Antigravity launcher privacy"
       : "Harness settings privacy",
   cursorAgentOnly
     ? "agent-only; no Cursor App router-state document"
@@ -455,7 +469,9 @@ add(
         : `mode ${configMode.toString(8)}`,
   configProtected
     ? undefined
-    : "Run ./bin/doctor --fix; the managed router URL contains a local caller capability.",
+    : TARGET === "agy"
+      ? "Run ./bin/model-router agy enable to repair the launcher."
+      : "Run ./bin/doctor --fix; the managed router URL contains a local caller capability.",
 );
 
 let selection = { providers: [], explicit: false };
@@ -476,6 +492,8 @@ const routedTransportActive = codexTarget
         ? existsSync(CLAUDE_CATALOG_PATH) && existsSync(CLAUDE_LAUNCHER_PATH)
         : TARGET === "openclaw"
           ? existsSync(OPENCLAW_CATALOG_PATH)
+          : TARGET === "agy"
+            ? agyIntegrationInstalled()
       : existsSync(DSH_CATALOG_PATH);
 // An install made with --no-provider --no-discovery is idle on purpose: the
 // selection is an explicit empty list and the discovery marker is set. That
@@ -1386,6 +1404,20 @@ if (TARGET === "gemini") {
   } catch (error) {
     add("fail", "Claude Code routing config", error instanceof Error ? error.message : String(error), "Run ./bin/model-router claude enable.");
   }
+} else if (TARGET === "agy") {
+  const cli = agyCliStatus();
+  add(
+    cli.available ? "ok" : "fail",
+    "Antigravity CLI",
+    cli.version || "agy is unavailable",
+    `Install Antigravity CLI ${MINIMUM_AGY_VERSION} or newer, or set AGY_BIN.`,
+  );
+  add(
+    routedTransportActive ? "ok" : "fail",
+    "Antigravity routing launcher",
+    AGY_LAUNCHER_PATH,
+    "Run ./bin/model-router agy enable.",
+  );
 } else if (TARGET === "openclaw") {
   try {
     const openclaw = childJson("openclaw-config-manager.mjs", ["status"]);
@@ -1632,6 +1664,15 @@ add(
         : `not ready on 127.0.0.1:${PORTS.router} after ${serviceLoaded ? 30 : 2} seconds; ${health.error}`,
   "Run ./bin/doctor --fix. If it still fails, create a support bundle.",
 );
+
+if (TARGET === "agy" && routedTransportActive && health.ok) {
+  try {
+    const count = await checkAgyGateway();
+    add(count || idleInstall ? "ok" : "warn", "Antigravity model discovery", `${count} models available`);
+  } catch (error) {
+    add("fail", "Antigravity model discovery", error.message, "Run ./bin/model-router agy doctor --fix.");
+  }
+}
 
 // A healthy router that no client can reach looks identical to a healthy
 // router, which is why this sits directly under the health check. When a

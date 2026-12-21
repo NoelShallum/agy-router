@@ -3,7 +3,7 @@ param(
   [switch]$CheckoutInstall,
   [switch]$PrepareOnly,
   [switch]$ForceDeps,
-  [ValidateSet("codex", "dsh", "gemini", "cursor", "claude", "openclaw")]
+  [ValidateSet("codex", "dsh", "gemini", "cursor", "claude", "openclaw", "agy")]
   [string]$Target = "codex",
   [string]$CursorPublicUrl,
   [string]$CursorHostname,
@@ -72,7 +72,7 @@ $PreviousRevision = $null
 $RepositoryUrl = if ($env:CODEX_ROUTER_REPOSITORY_URL) {
   $env:CODEX_ROUTER_REPOSITORY_URL
 } else {
-  "https://github.com/noelshallum/codex-router.git"
+  "https://github.com/NoelShallum/agy-router.git"
 }
 
 function Assert-Command([string]$Name, [string]$Help) {
@@ -149,6 +149,9 @@ if (-not $CheckoutInstall) {
       $Origin = (& git -C $InstallDir remote get-url origin).Trim()
       $AllowedOrigins = @(
         $RepositoryUrl,
+        "https://github.com/NoelShallum/agy-router",
+        "https://github.com/NoelShallum/agy-router.git",
+        "git@github.com:NoelShallum/agy-router.git",
         "https://github.com/noelshallum/codex-router",
         "https://github.com/noelshallum/codex-router.git",
         "git@github.com:noelshallum/codex-router.git",
@@ -257,6 +260,7 @@ $ConfigManager = switch ($Target) {
   "cursor" { "src\cursor-config-manager.mjs" }
   "claude" { "src\claude-code-config-manager.mjs" }
   "openclaw" { "src\openclaw-config-manager.mjs" }
+  "agy" { "src\agy-integration.mjs" }
   default { "src\config-manager.mjs" }
 }
 $ConfigEnableCommand = if ($Target -eq "codex") { "enable" } else { "install" }
@@ -305,6 +309,7 @@ try {
     "cursor" { (Get-InstallerStateField @($ConfigManager, "status") "appConfigured") -eq $true }
     "claude" { (Get-InstallerStateField @($ConfigManager, "status") "installed") -eq $true }
     "openclaw" { (Get-InstallerStateField @($ConfigManager, "status") "installed") -eq $true }
+    "agy" { (Get-InstallerStateField @($ConfigManager, "status") "installed") -eq $true }
     default { (Get-InstallerStateField @($ConfigManager, "status") "mode") -eq "router" }
   }
   $ServiceWasInstalled = (Get-InstallerStateField @("src\service.mjs", "status") "installed") -eq $true
@@ -613,6 +618,8 @@ try {
     Write-Host "Published all routed models to Claude Code. Run claude-router and choose a codex_router/anthropic/... model."
   } elseif ($Target -eq "openclaw") {
     Write-Host "Installed OpenClaw and published every routed model under its codex-router provider. Run openclaw to start."
+  } elseif ($Target -eq "agy") {
+    Write-Host "Antigravity CLI is connected. Run agy-router.cmd models or start a session with agy-router.cmd."
   } else {
     Write-Host "Installed the selected external model routes. Fully quit and reopen Codex."
   }

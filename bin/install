@@ -22,8 +22,8 @@ force_deps=false
 target=${MODEL_ROUTER_TARGET:-codex}
 
 case "$target" in
-  codex|dsh|gemini|cursor|claude|openclaw) ;;
-  *) echo "MODEL_ROUTER_TARGET must be codex, dsh, gemini, cursor, claude, or openclaw." >&2; exit 2 ;;
+  codex|dsh|gemini|cursor|claude|openclaw|agy) ;;
+  *) echo "MODEL_ROUTER_TARGET must be codex, dsh, gemini, cursor, claude, openclaw, or agy." >&2; exit 2 ;;
 esac
 
 for argument in "$@"; do
@@ -278,6 +278,10 @@ elif [ "$target" = openclaw ]; then
   config_manager=src/openclaw-config-manager.mjs
   config_enable_command=install
   config_disable_command=uninstall
+elif [ "$target" = agy ]; then
+  config_manager=src/agy-integration.mjs
+  config_enable_command=install
+  config_disable_command=uninstall
 else
   config_manager=src/config-manager.mjs
   config_enable_command=enable
@@ -317,6 +321,9 @@ elif [ "$target" = claude ]; then
   config_state_field=installed
   config_state_enabled=true
 elif [ "$target" = openclaw ]; then
+  config_state_field=installed
+  config_state_enabled=true
+elif [ "$target" = agy ]; then
   config_state_field=installed
   config_state_enabled=true
 else
@@ -521,6 +528,8 @@ elif [ "$target" = claude ]; then
 elif [ "$target" = openclaw ]; then
   echo "Installed OpenClaw and published every routed model under its codex-router provider."
   echo "Run openclaw to start; OpenClaw reads the route on the next agent run."
+elif [ "$target" = agy ]; then
+  echo "Run agy-router models to see the shared router's models, or agy-router to start a session."
 else
   echo "Installed the selected external model routes for Codex."
   # The configuration this install just rewrote is read once, at client start.

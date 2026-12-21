@@ -163,6 +163,28 @@ function modelParts(parts, items, ids) {
   }
 }
 
+// Antigravity's built-in tools declare types with the Gemini Schema enum.
+// Responses providers need JSON Schema types inside arrays and objects too.
+function geminiSchemaToJsonSchema(schema) {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return schema;
+  const converted = { ...schema };
+  if (typeof schema.type === "string") {
+    const type = schema.type.toLowerCase();
+    if (type === "type_unspecified") delete converted.type;
+    else converted.type = schema.nullable === true && type !== "null" ? [type, "null"] : type;
+  }
+  delete converted.nullable;
+  delete converted.propertyOrdering;
+  if (schema.properties && typeof schema.properties === "object") {
+    converted.properties = Object.fromEntries(
+      Object.entries(schema.properties).map(([name, child]) => [name, geminiSchemaToJsonSchema(child)]),
+    );
+  }
+  if (schema.items) converted.items = geminiSchemaToJsonSchema(schema.items);
+  if (Array.isArray(schema.anyOf)) converted.anyOf = schema.anyOf.map(geminiSchemaToJsonSchema);
+  return converted;
+}
+
 // A FunctionDeclaration can spell its schema two ways, and the one Gemini CLI
 // actually uses is the second: `tools.js` writes `parametersJsonSchema` for
 // every built-in tool and validates incoming calls against that same field.
@@ -173,7 +195,7 @@ function modelParts(parts, items, ids) {
 // spelling and may be a lossy rendering of it.
 function declarationSchema(declaration) {
   if (declaration.parametersJsonSchema) return declaration.parametersJsonSchema;
-  if (declaration.parameters) return declaration.parameters;
+  if (declaration.parameters) return geminiSchemaToJsonSchema(declaration.parameters);
   // Not omitted: a provider on the chat-completions path rejects a function
   // whose parameters are absent, and "takes no arguments" is a schema.
   return { type: "object", properties: {} };
@@ -440,7 +462,7 @@ export function geminiModelListPayload(models) {
         displayName: String(model.displayName || model.slug),
         description: "Routed by Codex Router.",
         inputTokenLimit: window,
-        outputTokenLimit: window,
+        outputTokenLimit: model.outputTokenLimit ?? window,
         supportedGenerationMethods: [...GEMINI_GENERATION_METHODS],
       };
     }),

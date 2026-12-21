@@ -8,6 +8,8 @@ import { privateFileIsProtected } from "../src/file-security.mjs";
 
 const stateDir = mkdtempSync(path.join(os.tmpdir(), "presence-state-test-"));
 process.env.CODEX_ROUTER_STATE_DIR = stateDir;
+const agyLauncher = path.join(stateDir, "agy-router");
+process.env.MODEL_ROUTER_AGY_LAUNCHER = agyLauncher;
 
 // A PATH with no `codex` on it, so the terminal-client probe answers no unless
 // a test puts one there. Set before the module loads: the probe memoizes.
@@ -151,6 +153,18 @@ test("a published harness leaves always-on alone", () => {
   assert.equal(effectivePresenceMode(), PRESENCE_ALWAYS);
   assert.equal(serviceFollowsHostApps(), false);
   unpublishHarness();
+});
+
+test("the owned Antigravity launcher pins the router on", () => {
+  setPresenceMode(PRESENCE_FOLLOW_CODEX);
+  writeFileSync(agyLauncher, "unrelated launcher\n");
+  assert.equal(effectivePresenceMode(), PRESENCE_FOLLOW_CODEX);
+  writeFileSync(agyLauncher, "#!/bin/sh\n# codex-router-agy-launcher\n");
+  assert.equal(effectivePresenceMode(), PRESENCE_ALWAYS);
+  assert.equal(readPresenceMode(), PRESENCE_FOLLOW_CODEX);
+  rmSync(agyLauncher);
+  assert.equal(effectivePresenceMode(), PRESENCE_FOLLOW_CODEX);
+  setPresenceMode(PRESENCE_ALWAYS);
 });
 
 test("presence rejects modes the tray does not offer", () => {

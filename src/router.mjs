@@ -11,10 +11,13 @@ import {
 import { promisify } from "node:util";
 
 import {
+  AGY_GATEWAY_PATH,
+  agyGatewayKey,
   assertCallerSecret,
   authenticatedRoute,
   callerBaseUrl,
   secretEqual,
+  validCallerSecret,
 } from "./caller-auth.mjs";
 import {
   CHECKPOINT_WARNING,
@@ -29,7 +32,7 @@ import {
   renderCompactionValue,
 } from "./compaction-checkpoint.mjs";
 import { handlePanelRequest, isPanelRoute } from "./desktop-panel.mjs";
-import { handleGeminiRequest, isGeminiRoute } from "./gemini-surface.mjs";
+import { GEMINI_ROUTE_PREFIX, handleGeminiRequest, isGeminiRoute } from "./gemini-surface.mjs";
 import { handleCursorRequest, isCursorRoute } from "./cursor-surface.mjs";
 import { handleClaudeRequest, isClaudeRoute } from "./claude-surface.mjs";
 import { routedClientModels } from "./routed-client-models.mjs";
@@ -241,6 +244,7 @@ import {
   nativeSessionTokenMatches,
 } from "./codex-native-session.mjs";
 import {
+  directLoopbackFetch,
   installStableFetchTransport,
   longIdleStreamFetch,
   loopbackProbeFetch,
@@ -287,6 +291,7 @@ const CATALOG_PATH =
 const INTERNAL_KEY =
   process.env.CODEX_ROUTER_INTERNAL_KEY || process.env.KIMI_INTERNAL_KEY;
 const CALLER_KEY = process.env.CODEX_ROUTER_CALLER_KEY;
+const AGY_GATEWAY_KEY = validCallerSecret(CALLER_KEY) ? agyGatewayKey(CALLER_KEY) : undefined;
 const QUIET =
   process.env.CODEX_ROUTER_QUIET === "1" || process.env.KIMI_PROXY_QUIET === "1";
 function positiveByteLimit(value, fallback) {
@@ -855,10 +860,16 @@ function authenticatedDirectV1Route(request, pathname) {
 }
 
 function authenticatedCallerRoute(request, requestUrl) {
-  return (
-    authenticatedRoute(requestUrl.pathname, CALLER_KEY) ||
-    authenticatedDirectV1Route(request, requestUrl.pathname)
-  );
+  const { pathname } = requestUrl;
+  const agyPrefix = `${AGY_GATEWAY_PATH}/`;
+  if (pathname.startsWith(agyPrefix)) {
+    const presented = bearerToken(request.headers.authorization);
+    return secretEqual(presented, AGY_GATEWAY_KEY) ? pathname : undefined;
+  }
+  const route = authenticatedRoute(pathname, CALLER_KEY);
+  // The AGY adapter has a bearer-only address. Keep its credentials out of URLs.
+  if (route?.startsWith(agyPrefix)) return undefined;
+  return route || authenticatedDirectV1Route(request, pathname);
 }
 
 // ChatGPT's own backend accepts a narrower request than the public Responses
@@ -3115,6 +3126,16 @@ function geminiRoutedModels() {
     contextWindow: Number.isFinite(model.context_window)
       ? model.context_window
       : model.contextWindow,
+  }));
+}
+
+function agyRoutedModels() {
+  return routedClientModels().models.map((model) => ({
+    ...model,
+    // Antigravity reserves this output budget inside the context window before
+    // it builds an agent. The registry tracks context size, so leave room for
+    // the prompt even on small local models.
+    outputTokenLimit: Math.min(8192, Math.max(1, Math.floor((model.contextWindow ?? 131072) / 4))),
   }));
 }
 
@@ -5581,14 +5602,17 @@ async function handleRequest(request, response) {
     await handleModels(response);
     return;
   }
-  // Gemini CLI speaks nothing but the Gemini API, so it gets its own leaf
-  // behind the same capability. The handler translates and re-enters
-  // `/v1/responses` over the loopback rather than reaching a provider itself --
-  // there is still exactly one request path to keep correct.
-  if (isGeminiRoute(requestUrl.pathname)) {
-    await handleGeminiRequest(request, response, requestUrl.pathname, {
+  // Gemini CLI and Antigravity's GenAI gateway share the same adapter.
+  // It translates the request and re-enters the canonical Responses path.
+  const agyRoute = requestUrl.pathname.startsWith(`${AGY_GATEWAY_PATH}/`);
+  if (agyRoute || isGeminiRoute(requestUrl.pathname)) {
+    const geminiRoute = agyRoute
+      ? `${GEMINI_ROUTE_PREFIX}${requestUrl.pathname.slice(AGY_GATEWAY_PATH.length)}`
+      : requestUrl.pathname;
+    await handleGeminiRequest(request, response, geminiRoute, {
       responsesUrl: `${callerBaseUrl(LISTEN_PORT, CALLER_KEY)}/responses`,
-      routedModels: geminiRoutedModels,
+      routedModels: agyRoute ? agyRoutedModels : geminiRoutedModels,
+      fetchImpl: directLoopbackFetch,
     });
     return;
   }

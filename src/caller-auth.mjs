@@ -1,7 +1,8 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { CODEX_PATCH_HOOK_BASE_PATH } from "./codex-patch-hook-endpoint.mjs";
 
 export const CALLER_PATH_PREFIX = "/_codex-router";
+export const AGY_GATEWAY_PATH = "/agy";
 const MINIMUM_SECRET_LENGTH = 32;
 const SECRET_PATTERN = /^[A-Za-z0-9_-]+$/;
 
@@ -54,6 +55,14 @@ export function geminiBasePath(secret) {
 
 export function geminiBaseUrl(port, secret) {
   return `http://127.0.0.1:${port}${geminiBasePath(secret)}`;
+}
+
+// AGY sends a bearer to its gateway. Scope it to that adapter so the shared
+// caller capability never enters Antigravity's environment or logs.
+export function agyGatewayKey(callerSecret) {
+  return createHmac("sha256", assertCallerSecret(callerSecret))
+    .update("codex-router/agy-gateway")
+    .digest("base64url");
 }
 
 // Claude Code appends `/v1/messages` and `/v1/models` to this gateway origin.

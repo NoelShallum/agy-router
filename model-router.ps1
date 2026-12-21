@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
   [Parameter(Position = 0, Mandatory = $true)]
-  [ValidateSet("codex", "dsh", "gemini", "cursor", "claude", "openclaw")]
+  [ValidateSet("codex", "dsh", "gemini", "cursor", "claude", "openclaw", "agy")]
   [string]$Target,
 
   [Parameter(Position = 1, Mandatory = $true)]

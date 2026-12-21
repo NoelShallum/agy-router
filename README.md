@@ -1,6 +1,60 @@
-# Codex Router
+# AGY Router
 
-## Install everything (recommended)
+Use the providers configured in Codex Router from Google Antigravity CLI (`agy`). The project is based on [Codex Router](https://github.com/NoelShallum/codex-router).
+
+## Make models appear in Antigravity CLI
+
+The `agy` target connects Antigravity CLI 1.2.15 or newer to the shared router
+using Google's GenAI gateway configuration. The `agy-router` launcher sets the
+gateway for that session. It discovers the router's selected models on startup
+and uses the same provider credentials, streaming, and tool routing as the other
+clients. [Antigravity gateway documentation](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway)
+
+On macOS or Linux, install with `--guided` to pick providers
+or use `--auto --providers configured` with existing credentials.
+
+```sh
+git clone https://github.com/NoelShallum/agy-router.git
+cd agy-router
+./install.sh --target agy --guided
+agy-router models
+agy-router
+agy-router --model MODEL_ID -p "Explain the structure of this project."
+```
+
+To add the launcher to an existing router, run `./bin/model-router agy enable`
+from that router's checkout once it has the `agy` target.
+
+Copy a model ID from `agy-router models` or select one with `/model` inside
+Antigravity. The gateway advertises an output budget of up to 8,192 tokens per
+turn, with a smaller budget for models with short context windows. The launcher
+is installed in `~/.local/bin`. On Windows, run
+the installed launcher from PowerShell.
+
+```powershell
+git clone https://github.com/NoelShallum/agy-router.git
+cd agy-router
+.\install.ps1 -Target agy -Guided
+& "$env:LOCALAPPDATA\codex-router\bin\agy-router.cmd" models
+```
+
+The launcher uses a scoped bearer for the local gateway and keeps gateway
+settings out of Antigravity's configuration files. Plain `agy` uses your usual
+Antigravity setup. On managed devices, administrator gateway settings take
+precedence. Antigravity's picker limits the number of custom models it displays
+to 32. [Antigravity model configuration](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#configure_models)
+
+```sh
+./bin/model-router agy doctor
+./bin/model-router agy status
+./bin/model-router agy disable
+```
+
+Doctor checks local model discovery without a provider call. Disable removes the
+launcher and retains the shared router while another installed client uses it.
+On Windows use `.\model-router.ps1 agy doctor`, `status`, or `disable`.
+
+## Install Codex and the Control Center
 
 This is the default setup: **guided provider setup + Electron Control Center +
 tray/menu-bar app + macOS desktop widget**.
@@ -59,7 +113,7 @@ Use Anthropic, Kimi, DeepSeek, xAI, GitHub Copilot, and other external models
 inside the Codex App and CLI. One local installation can also serve
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) and
 [Gemini CLI](https://github.com/google-gemini/gemini-cli), plus Cursor Agent
-and Cursor App, Claude Code, and [OpenClaw](https://github.com/openclaw/openclaw).
+and Cursor App, Claude Code, Antigravity CLI, and [OpenClaw](https://github.com/openclaw/openclaw).
 Your provider
 credentials stay on your computer.
 

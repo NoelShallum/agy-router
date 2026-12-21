@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-repository_url=${CODEX_ROUTER_REPOSITORY_URL:-https://github.com/noelshallum/codex-router.git}
+repository_url=${CODEX_ROUTER_REPOSITORY_URL:-https://github.com/NoelShallum/agy-router.git}
 default_data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
 install_dir=$default_data_dir/codex-router
 prepare_only=false
@@ -24,12 +24,13 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-Install external model routes for Codex, DeepSeek Harness, Gemini CLI, Cursor, Claude Code, or OpenClaw.
+Install external model routes for Codex, DeepSeek Harness, Gemini CLI, Cursor, Claude Code, OpenClaw, or Antigravity CLI.
 
 Options:
   --install-dir PATH  Stable checkout used by the background service
   --target APP        Install for "codex" (default), "dsh" (DeepSeek Harness),
-                      "gemini" (Gemini CLI), "cursor", "claude", or "openclaw"
+                      "gemini" (Gemini CLI), "cursor", "claude", "openclaw",
+                      or "agy" (Antigravity CLI)
   --cursor-public-url URL
                       Stable HTTPS tunnel origin for Cursor App; forward it
                       to the local Cursor edge port printed during setup
@@ -138,7 +139,7 @@ local_modifications_message() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --target)
-      [ "$#" -ge 2 ] || die "--target requires codex, dsh, gemini, cursor, claude, or openclaw"
+      [ "$#" -ge 2 ] || die "--target requires codex, dsh, gemini, cursor, claude, openclaw, or agy"
       target=$2
       shift 2
       ;;
@@ -234,8 +235,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$target" in
-  codex|dsh|gemini|cursor|claude|openclaw) ;;
-  *) die "--target must be codex, dsh, gemini, cursor, claude, or openclaw" ;;
+  codex|dsh|gemini|cursor|claude|openclaw|agy) ;;
+  *) die "--target must be codex, dsh, gemini, cursor, claude, openclaw, or agy" ;;
 esac
 if [ -n "$cursor_public_url" ]; then
   [ "$target" = cursor ] || die "--cursor-public-url applies to --target cursor only"
@@ -285,7 +286,7 @@ if [ -z "$repo_dir" ]; then
   if [ -d "$install_dir/.git" ]; then
     origin_url=$(git -C "$install_dir" remote get-url origin 2>/dev/null || true)
     case "$origin_url" in
-      "$repository_url"|https://github.com/[Nn]oel[Ss]hallum/codex-router|https://github.com/[Nn]oel[Ss]hallum/codex-router.git|git@github.com:[Nn]oel[Ss]hallum/codex-router.git|https://github.com/duolahypercho/codex-router|https://github.com/duolahypercho/codex-router.git|git@github.com:duolahypercho/codex-router.git)
+      "$repository_url"|https://github.com/[Nn]oel[Ss]hallum/agy-router|https://github.com/[Nn]oel[Ss]hallum/agy-router.git|git@github.com:[Nn]oel[Ss]hallum/agy-router.git|https://github.com/[Nn]oel[Ss]hallum/codex-router|https://github.com/[Nn]oel[Ss]hallum/codex-router.git|git@github.com:[Nn]oel[Ss]hallum/codex-router.git|https://github.com/duolahypercho/codex-router|https://github.com/duolahypercho/codex-router.git|git@github.com:duolahypercho/codex-router.git)
         ;;
       *)
         die "$install_dir already contains a different Git repository"
@@ -392,6 +393,9 @@ case "$target" in
     ;;
   openclaw)
     printf '\nCodex Router installed OpenClaw and published every routed model under its codex-router provider. Run openclaw to start.\n'
+    ;;
+  agy)
+    printf '\nAntigravity CLI is connected. Run agy-router models or start a session with agy-router.\n'
     ;;
   *)
     printf '\nCodex Router is installed. Fully quit Codex, reopen it, and start a new task.\n'

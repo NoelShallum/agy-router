@@ -16,6 +16,6 @@ while [ -L "$self" ]; do
 done
 repo_dir=$(CDPATH= cd -P -- "$(dirname -- "$self")/.." && pwd -P)
 case "${MODEL_ROUTER_TARGET:-codex}" in
-  codex|dsh|gemini|cursor|claude|openclaw) exec node "$repo_dir/src/doctor.mjs" "$@" ;;
-  *) echo "MODEL_ROUTER_TARGET must be codex, dsh, gemini, cursor, claude, or openclaw." >&2; exit 2 ;;
+  codex|dsh|gemini|cursor|claude|openclaw|agy) exec node "$repo_dir/src/doctor.mjs" "$@" ;;
+  *) echo "MODEL_ROUTER_TARGET must be codex, dsh, gemini, cursor, claude, openclaw, or agy." >&2; exit 2 ;;
 esac

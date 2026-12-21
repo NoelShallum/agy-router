@@ -33,6 +33,7 @@ import {
   writeProviderSelection,
 } from "./provider-selection.mjs";
 import { writeDiscoveryMode } from "./discovery-mode.mjs";
+import { MINIMUM_AGY_VERSION, agyCliStatus } from "./agy-integration.mjs";
 import { trayDecision, traySetupError } from "./tray-install.mjs";
 import { resolveVisionEngine } from "./vision-bridge.mjs";
 import {
@@ -481,6 +482,10 @@ function installTray() {
 
 async function main() {
   if (setupArgumentError) throw incomplete(setupArgumentError);
+  const agyTarget = TARGET === "agy";
+  if (agyTarget && !selectionOnly && !agyCliStatus().available) {
+    throw incomplete(`Install Antigravity CLI (agy) ${MINIMUM_AGY_VERSION} or newer and rerun setup.`);
+  }
   const legacy = detectLegacyInstallations();
   if (
     legacy.unknownConflict &&
@@ -657,6 +662,8 @@ async function main() {
               ? `  Changes: per-user background service and a router-owned claude-router launcher; Claude settings stay untouched\n`
             : openclawTarget
               ? `  Changes: installs OpenClaw when missing, starts the shared background service, and owns only models.providers.codex-router\n`
+            : agyTarget
+              ? `  Changes: per-user background service and a router-owned agy-router launcher\n`
             : `  Native catalog: ${adoptNativeCatalog ? "adopt existing user catalog" : "capture from Codex"}\n` +
               `  Changes: per-user background service and the managed Codex config block\n`),
     );
@@ -739,6 +746,9 @@ async function main() {
         : openclawTarget
           ? `\nOpenClaw is ready with: ${providerSummary}\n` +
             `Run \`openclaw\`; every routed model is available under the \`codex-router\` provider.\n`
+        : agyTarget
+          ? `\nAntigravity CLI is ready with: ${providerSummary}\n` +
+            `Run \`agy-router models\` to list models or \`agy-router\` to start a session.\n`
         : `\nCodex Router is ready with: ${providerSummary}\nFully quit Codex, reopen it, and start a new task.\n`,
   );
   if (visionBridge?.enabled && visionBridge.engine) {
