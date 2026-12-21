@@ -9,6 +9,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { launchAntigravity } from "../src/antigravity.mjs";
 import { cloudCodeModelId } from "../src/cloud-code.mjs";
 import { chatRequest, geminiStream } from "../src/gemini-wire.mjs";
 
@@ -82,6 +83,38 @@ test("launcher supplies only the session credential and retains the model routes
     console.log((await response.json()).data[0].id);
   `);
   assert.equal((await cli("--", program)).stdout.trim(), "openai/fixture");
+});
+
+test("a large gateway picker keeps distinct executor models available across providers", async (t) => {
+  const { home, env } = fixture(t);
+  const program = path.join(home, "read-picker.mjs");
+  const catalog = path.join(home, "picker.json");
+  writeFileSync(program, `
+    import { writeFileSync } from "node:fs";
+    const response = await fetch(process.env.AGY_LLM_GATEWAY_URL + "/v1/models", {
+      headers: { authorization: "Bearer " + process.env.AGY_LLM_GATEWAY_API_KEY },
+    });
+    writeFileSync(${JSON.stringify(catalog)}, await response.text());
+  `);
+  const levels = ["none", "low", "medium", "high", "xhigh", "max"];
+  const models = [
+    ...Array.from({ length: 12 }, (_, index) => ({
+      id: `opencode-go/model-${index}`, model: `model-${index}`, provider: "opencode-go",
+      supportsTools: true, featured: index < 6, effortLevels: levels,
+    })),
+    { id: "opencode-go/kimi", model: "kimi", provider: "opencode-go", supportsTools: true },
+    { id: "opencode-go/variant", model: "variant", canonicalModel: "model-0", provider: "opencode-go", featured: true, effortLevels: levels },
+    ...Array.from({ length: 29 }, (_, index) => ({
+      id: `ollama-cloud/model-${index}`, model: `model-${index}`, provider: "ollama-cloud",
+    })),
+  ];
+  models[0].canonicalModel = "model-0";
+  assert.equal(await launchAntigravity([program], models, { env, gatewayOnly: true }), 0);
+  const ids = JSON.parse(readFileSync(catalog)).data.map(({ id }) => id);
+  assert.equal(ids.length, 32);
+  assert.ok(ids.includes("openai/opencode-go/kimi"));
+  assert.ok(ids.includes("openai/ollama-cloud/model-10"));
+  assert.ok(ids.includes("openai/opencode-go/model-0-high"));
 });
 
 test("a signed-in launcher selects the local Cloud Code router with the requested external model", {

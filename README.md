@@ -153,17 +153,19 @@ account. [Antigravity gateway protocol](https://docs.cloud.google.com/gemini/ent
 
 ## Choose planner, executor, and subagent models
 
-Start an OpenCode Go gateway session with `agy-router --gateway-only --provider opencode-go`
-and open `/model`. Highlight **Orchestrator** and use **Tab** to move between
-the planner, executor, and their effort controls. Use **Left** or **Right**
-to change the focused selection. Antigravity
+Start `agy-router --gateway-only --model Orchestrator` and open `/model`.
+Highlight **Orchestrator** and use **Tab** to move between the planner,
+executor, and their effort controls. Use **Left** or **Right** to change
+the focused selection, then press **Enter** to confirm. Antigravity
 shows the gateway's provider-qualified model IDs in the picker. AGY Router
 accepts the shorter aliases from `agy-router routes` with `--model`.
-Signed-in sessions add tool-capable external models to the Orchestrator roles
-available to the account. [Antigravity model selection](https://antigravity.google/docs/models/#orchestrator)
+The Google-signed-in CLI uses the account's native Orchestrator roles.
+Use a gateway session to select external planners and executors interactively.
+[Antigravity model selection](https://antigravity.google/docs/models/#orchestrator)
 
 Antigravity's enterprise gateway picker supports up to 32 custom model IDs,
-including effort variants. AGY Router draws from each connected provider.
+including effort variants. When the catalog exceeds that limit, AGY Router
+reserves most slots for different models from the connected providers.
 Use `--provider ID` to scope the picker or `--model ID` to keep that model
 and its effort choices available. `agy-router routes` still lists the full
 catalog. [Antigravity gateway model configuration](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway#configure_models)

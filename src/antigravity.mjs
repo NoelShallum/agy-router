@@ -11,7 +11,7 @@ import { modelKey, PROVIDERS } from "./models.mjs";
 
 const GATEWAY_TIERS = ["AGY_LLM_GATEWAY_TIER_FLASH", "AGY_LLM_GATEWAY_TIER_FLASH_LITE", "AGY_LLM_GATEWAY_TIER_PRO"];
 const GATEWAY_MODEL_LIMIT = 32;
-const GATEWAY_BASE_CHOICES = 12;
+const GATEWAY_BASE_CHOICES = 24;
 const AGY_MODEL_PROVIDER = /^(?:openai|anthropic|google)\//;
 
 function executable(env) {
@@ -142,7 +142,21 @@ function gatewayPicker(families, byId, requested, required) {
     if (!byProvider.has(model.provider)) byProvider.set(model.provider, []);
     byProvider.get(model.provider).push(model);
   }
-  const queues = [...byProvider.values()];
+  const queues = [...byProvider.values()].map((models) => {
+    const seen = new Set();
+    const primary = [];
+    const alternatives = [];
+    for (const model of models) {
+      const canonical = JSON.stringify([model.endpoint, model.keyEnv, model.canonicalModel || model.model]);
+      if (model.supportsTools === false || seen.has(canonical)) {
+        alternatives.push(model);
+      } else {
+        seen.add(canonical);
+        primary.push(model);
+      }
+    }
+    return [...primary, ...alternatives];
+  });
   const ordered = [];
   for (let index = 0; ordered.length < bases.length; index++) {
     for (const queue of queues) if (queue[index]) ordered.push(queue[index]);
@@ -242,6 +256,7 @@ export async function launchAntigravity(args, models, { env = process.env, gatew
   const routed = !lifecycle && available.length > 0;
   const cloudCodeOrigin = routed && native ? googleOrigin(env.CLOUD_CODE_URL) : undefined;
   const { families, aliases } = modelFamilies(available, Boolean(cloudCodeOrigin));
+  if (cloudCodeOrigin) aliases.set("Orchestrator", "gemini-pro-orchestrator");
   const served = [...families.values()].flat();
   let forwarded = args;
   let selection = { models: [], roles: [] };

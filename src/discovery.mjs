@@ -94,6 +94,7 @@ function routeMetadata(entry, provider) {
   const outputLimit = entry.limit?.output ?? entry.top_provider?.max_completion_tokens ?? entry.max_output_tokens;
   const capabilities = entry.capabilities;
   const reasoning = capabilities?.reasoning;
+  const canonicalModel = typeof entry.canonical_id === "string" && entry.canonical_id.trim();
   const levels = Array.isArray(reasoning?.effort) ? [...reasoning.effort] : deepSeekEfforts(provider, entry.id) ?? [];
   if (levels.length && reasoning?.toggle === true) levels.push("none");
   const effortLevels = reasoning?.supported === false ? [] : reasoningEfforts(levels);
@@ -113,6 +114,7 @@ function routeMetadata(entry, provider) {
     ...(capabilities?.top_p === false && { supportsTopP: false }),
     ...((effortLevels.length || reasoning?.supported === false) && { effortLevels }),
     ...(reasoningContent && { reasoningContent }),
+    ...(canonicalModel && { canonicalModel }),
     ...(entry.go?.featured === true && { featured: true }),
   };
 }

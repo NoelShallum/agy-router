@@ -81,6 +81,7 @@ test("connected providers discover the full chat catalog and retain model capabi
   const go = [
     {
       id: "gpt-6-luna",
+      canonical_id: "openai/gpt-6-luna",
       type: "chat",
       api: { responses: {} },
       limit: { context: 1050000, output: 128000 },
@@ -115,6 +116,7 @@ test("connected providers discover the full chat catalog and retain model capabi
   const gpt = models.find(({ id }) => id === "opencode-go/gpt-6-luna");
   assert.equal(gpt.endpoint, "https://opencode.ai/inference/go/openai/v1/chat/completions");
   assert.equal(gpt.tokenField, "max_completion_tokens");
+  assert.equal(gpt.canonicalModel, "openai/gpt-6-luna");
   assert.equal(gpt.contextWindow, 1050000);
   assert.equal(gpt.supportsTools, true);
   assert.equal(gpt.supportsImages, true);
