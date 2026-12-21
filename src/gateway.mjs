@@ -1,10 +1,12 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -56,7 +58,8 @@ function providerPayload(body, model) {
   payload[model.tokenField] = Number.isSafeInteger(requested) && requested > 0
     ? Math.min(model.maxOutput, requested)
     : model.maxOutput;
-  if (model.provider === "deepseek") {
+  if (model.provider === "deepseek" ||
+      (model.provider === "opencode-go" && model.model.startsWith("deepseek-"))) {
     // DeepSeek thinking mode requires replaying provider-specific reasoning
     // across tool turns. Ordinary Chat Completions messages are sufficient in
     // its non-thinking mode.
@@ -66,7 +69,7 @@ function providerPayload(body, model) {
   return payload;
 }
 
-async function relay(response, body, model) {
+async function relay(response, body, model, sessionId) {
   const controller = new AbortController();
   const disconnect = () => controller.abort();
   response.once("close", disconnect);
@@ -79,6 +82,10 @@ async function relay(response, body, model) {
           "content-type": "application/json",
           accept: body.stream ? "text/event-stream" : "application/json",
           ...(model.key && { authorization: `Bearer ${model.key}` }),
+          ...(model.provider === "opencode-go" && {
+            "user-agent": `agy-router/${version}`,
+            "x-opencode-session": sessionId,
+          }),
         },
         body: JSON.stringify(providerPayload(body, model)),
         redirect: "error",
@@ -108,6 +115,7 @@ async function relay(response, body, model) {
 export async function startGateway(models) {
   const routes = new Map(models.map((model) => [model.id, model]));
   const key = randomBytes(32).toString("base64url");
+  const sessionId = randomUUID();
   const authorization = Buffer.from(`Bearer ${key}`);
   const server = createServer(async (request, response) => {
     try {
@@ -130,7 +138,7 @@ export async function startGateway(models) {
       const body = await readTurn(request);
       const model = routes.get(body.model);
       if (!model) throw new RequestError(404, "Choose a configured model from agy-router models.");
-      await relay(response, body, model);
+      await relay(response, body, model, sessionId);
     } catch (error) {
       if (response.destroyed) return;
       if (response.headersSent) {

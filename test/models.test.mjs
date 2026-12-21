@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -11,6 +11,19 @@ function environment(t) {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return { AGY_ROUTER_CONFIG_DIR: directory, OPENROUTER_API_KEY: "fixture-provider-key" };
 }
+
+test("an OpenCode Go key adds DeepSeek models without a configuration file", (t) => {
+  const env = { ...environment(t), OPENCODE_GO_API_KEY: "fixture-go-key" };
+  const models = listModels(env);
+  assert.deepEqual(new Set(models.map(({ id }) => id)), new Set([
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/deepseek-v4-pro",
+  ]));
+  assert.ok(models.every((model) => model.endpoint === "https://opencode.ai/inference/go/v1/chat/completions"));
+  assert.ok(models.every((model) => modelKey(model, env) === "fixture-go-key"));
+  assert.equal(existsSync(modelsDirectory(env)), false);
+  assert.deepEqual(listModels({ ...env, OPENCODE_GO_API_KEY: "" }), []);
+});
 
 test("route files store model settings and key variable names", (t) => {
   const env = environment(t);

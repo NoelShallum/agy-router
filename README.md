@@ -33,6 +33,25 @@ run `node bin/agy-router.mjs` directly from the checkout.
 
 ## Add models
 
+### OpenCode Go quick start
+
+Create an API key in your OpenCode Go workspace and set `OPENCODE_GO_API_KEY`
+in your shell. AGY Router automatically adds DeepSeek V4.1 Flash and V4 Pro.
+[OpenCode Go setup and API](https://opencode.ai/docs/console/go/)
+
+```bash
+read -rsp 'OpenCode Go API key: ' OPENCODE_GO_API_KEY
+export OPENCODE_GO_API_KEY
+printf '\n'
+agy-router models
+agy-router --model opencode-go/deepseek-v4.1-flash
+```
+
+Use `/model` to switch to `opencode-go/deepseek-v4-pro` during the session.
+You can add more OpenCode Go models with `agy-router add opencode-go MODEL_ID`.
+
+### DeepSeek API
+
 For DeepSeek, set `DEEPSEEK_API_KEY` in your terminal and add a model ID
 from your provider account. [DeepSeek API documentation](https://api-docs.deepseek.com/)
 
@@ -70,6 +89,7 @@ agy-router --model lab
 | `kimi` | `MOONSHOT_API_KEY` |
 | `ollama` | Optional for local Ollama |
 | `openai` | `OPENAI_API_KEY` |
+| `opencode-go` | `OPENCODE_GO_API_KEY` |
 | `openrouter` | `OPENROUTER_API_KEY` |
 
 Run `agy-router providers` for the endpoint URLs and `agy-router help` for

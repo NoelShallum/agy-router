@@ -10,9 +10,11 @@ export const PROVIDERS = Object.freeze({
   kimi: { baseUrl: "https://api.moonshot.ai/v1", keyEnv: "MOONSHOT_API_KEY" },
   ollama: { baseUrl: "http://127.0.0.1:11434/v1" },
   openai: { baseUrl: "https://api.openai.com/v1", keyEnv: "OPENAI_API_KEY", tokenField: "max_completion_tokens" },
+  "opencode-go": { baseUrl: "https://opencode.ai/inference/go/v1", keyEnv: "OPENCODE_GO_API_KEY" },
   openrouter: { baseUrl: "https://openrouter.ai/api/v1", keyEnv: "OPENROUTER_API_KEY" },
 });
 
+const GO_STARTER_MODELS = ["deepseek-v4.1-flash", "deepseek-v4-pro"];
 const ID_PATTERN = /^[a-z0-9][a-z0-9._:/~-]{0,159}$/;
 const KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const DEFAULT_MAX_OUTPUT = 8192;
@@ -97,14 +99,19 @@ function modelPath(directory, id) {
 
 export function listModels(env = process.env) {
   const directory = modelsDirectory(env);
-  let files;
+  let files = [];
   try {
     files = readdirSync(directory, { withFileTypes: true });
   } catch (error) {
-    if (error.code === "ENOENT") return [];
-    throw error;
+    if (error.code !== "ENOENT") throw error;
   }
   const models = new Map();
+  if (env.OPENCODE_GO_API_KEY?.trim()) {
+    for (const model of GO_STARTER_MODELS) {
+      const entry = normalizeModel({ provider: "opencode-go", model });
+      models.set(entry.id, entry);
+    }
+  }
   for (const file of files) {
     if (!file.isFile() || !file.name.endsWith(".json")) continue;
     const filename = path.join(directory, file.name);

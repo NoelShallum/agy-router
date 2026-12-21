@@ -116,3 +116,25 @@ test("gateway preserves provider status and protects credentials from echoed err
   assert.deepEqual(provider.calls[0].body.thinking, { type: "disabled" });
   assert.equal(provider.calls[0].body.reasoning_effort, undefined);
 });
+
+test("OpenCode Go gets the router identity and a stable session ID", async (t) => {
+  const provider = await mockProvider(t, (response) => {
+    response.writeHead(200, { "content-type": "application/json" }).end('{"choices":[]}');
+  });
+  const gateway = await startGateway([{
+    id: "flash", model: "deepseek-v4.1-flash", provider: "opencode-go",
+    endpoint: provider.endpoint, key: "test-go-key", maxOutput: 8192, tokenField: "max_tokens",
+  }]);
+  t.after(gateway.close);
+  for (const messages of [[{ role: "user", content: "hello" }], [{ role: "user", content: "follow up" }]]) {
+    const response = await post(gateway, { model: "flash", messages });
+    assert.equal(response.status, 200);
+    await response.text();
+  }
+  const [first, second] = provider.calls;
+  assert.match(first.headers["user-agent"], /^agy-router\//);
+  assert.ok(first.headers["x-opencode-session"]);
+  assert.equal(second.headers["x-opencode-session"], first.headers["x-opencode-session"]);
+  assert.equal(first.headers.authorization, "Bearer test-go-key");
+  assert.deepEqual(second.body.thinking, { type: "disabled" });
+});
